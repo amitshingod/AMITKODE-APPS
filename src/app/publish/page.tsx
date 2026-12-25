@@ -2,28 +2,14 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import {
-  CheckCircle2,
-  ImagePlus,
-  Link as LinkIcon,
-  Rocket,
-  Upload,
-  X,
-} from "lucide-react";
+import { CheckCircle2, ImagePlus, Link as LinkIcon, Rocket, Upload, X } from "lucide-react";
 import { useStore } from "@/components/providers/StoreProvider";
 import { SplitConfirm } from "@/components/interactions/SplitConfirm";
 import { EmptyState } from "@/components/ui/EmptyState";
-import {
-  ACCENT_SWATCHES,
-  APP_CATEGORIES,
-  MAX_APK_BYTES,
-  MAX_SCREENSHOTS_COUNT,
-} from "@/lib/constants";
-import { cn, formatBytes, isValidHttpsUrl, validateApkFile, validateImageFile } from "@/lib/utils";
+import { ACCENT_SWATCHES, APP_CATEGORIES, MAX_SCREENSHOTS_COUNT } from "@/lib/constants";
+import { cn, isValidHttpsUrl, validateImageFile } from "@/lib/utils";
 
 export default function PublishPage() {
-  const router = useRouter();
   const { profile, submitApp } = useStore();
 
   const [name, setName] = useState("");
@@ -34,49 +20,55 @@ export default function PublishPage() {
   const [packageName, setPackageName] = useState("");
   const [minAndroid, setMinAndroid] = useState("9.0");
   const [tagsRaw, setTagsRaw] = useState("");
-  const [changelog, setChangelog] = useState("Initial community release.");
+  const [changelog, setChangelog] = useState("Initial release.");
   const [accent, setAccent] = useState<string>(ACCENT_SWATCHES[0]);
-  const [externalApkUrl, setExternalApkUrl] = useState("");
+  const [apkUrl, setApkUrl] = useState("");
+  const [apkSizeMb, setApkSizeMb] = useState("");
 
   const [iconFile, setIconFile] = useState<File | null>(null);
   const [iconPreview, setIconPreview] = useState<string | null>(null);
   const [screenshots, setScreenshots] = useState<File[]>([]);
   const [shotPreviews, setShotPreviews] = useState<string[]>([]);
-  const [apkFile, setApkFile] = useState<File | null>(null);
 
   const [error, setError] = useState<string | null>(null);
-  const [submittedSlug, setSubmittedSlug] = useState<string | null>(null);
+  const [submittedApp, setSubmittedApp] = useState<{ slug: string; status: string } | null>(null);
 
   if (!profile) {
     return (
       <div className="mx-auto max-w-xl py-10">
         <EmptyState
           title="Sign in to publish an app"
-          description="Any community developer can publish apps for free. Sign in with Email OTP or Google to submit your APK to the review queue."
-          actionLabel="Sign in with OTP"
+          description="Sign in with your Google account to submit a real Android app to AMITKODE Store."
+          actionLabel="Sign in with Google"
           actionHref="/login"
         />
       </div>
     );
   }
 
-  if (submittedSlug) {
+  if (submittedApp) {
     return (
       <div className="mx-auto max-w-xl py-10">
         <div className="glass-card flex flex-col items-center rounded-[32px] p-10 text-center">
           <div className="flex h-16 w-16 items-center justify-center rounded-full border border-mint/40 bg-mint/15 text-mint shadow-mint">
             <CheckCircle2 className="h-8 w-8" />
           </div>
-          <h1 className="mt-5 text-2xl font-semibold text-white">Submitted for Review</h1>
+          <h1 className="mt-5 text-2xl font-semibold text-white">
+            {submittedApp.status === "approved" ? "Published Live!" : "Submitted for Review"}
+          </h1>
           <p className="mt-2 max-w-md text-sm text-white/60">
-            Your app is now in the Admin Approval Queue. Once approved, it will appear live on Home, Discover, and Search.
+            {submittedApp.status === "approved"
+              ? "Your app is now live in the real Firestore catalog and visible to everyone."
+              : "Your app is saved in Firestore and queued for admin approval."}
           </p>
           <div className="mt-7 flex flex-wrap justify-center gap-3">
-            <Link href="/dashboard" className="btn-mint">
-              Open Developer Dashboard
-            </Link>
-            <Link href="/admin" className="btn-glass">
-              View Admin Queue
+            {submittedApp.status === "approved" && (
+              <Link href={`/apps/${submittedApp.slug}`} className="btn-mint">
+                View Live Listing
+              </Link>
+            )}
+            <Link href="/dashboard" className="btn-glass">
+              Open Dashboard
             </Link>
           </div>
         </div>
@@ -115,17 +107,6 @@ export default function PublishPage() {
     setShotPreviews((prev) => [...prev, ...arr.map((f) => URL.createObjectURL(f))]);
   };
 
-  const handleApkPick = (file: File | undefined) => {
-    if (!file) return;
-    const err = validateApkFile(file);
-    if (err) {
-      setError(err);
-      return;
-    }
-    setError(null);
-    setApkFile(file);
-  };
-
   const handleSubmit = async () => {
     setError(null);
     if (name.trim().length < 2) {
@@ -144,10 +125,13 @@ export default function PublishPage() {
       setError("Use semantic version format like 1.0.0.");
       throw new Error("validation");
     }
-    if (externalApkUrl && !isValidHttpsUrl(externalApkUrl)) {
-      setError("External APK link must be a valid https:// URL.");
+    if (!apkUrl.trim() || !isValidHttpsUrl(apkUrl)) {
+      setError("Provide a real https:// APK download link (e.g. GitHub Releases).");
       throw new Error("validation");
     }
+    const sizeNum = parseFloat(apkSizeMb);
+    const apkSizeBytes = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.round(sizeNum * 1024 * 1024) : 0;
+
     const tags = tagsRaw
       .split(",")
       .map((t) => t.trim().toLowerCase().replace(/[^a-z0-9-]/g, ""))
@@ -167,15 +151,14 @@ export default function PublishPage() {
       accent_color: accent,
       iconFile,
       screenshotFiles: screenshots,
-      apkFile,
-      external_apk_url: externalApkUrl,
+      apkUrl: apkUrl.trim(),
+      apkSizeBytes,
     });
     if (!res.ok || !res.app) {
       setError(res.error || "Submission failed.");
       throw new Error("failed");
     }
-    setSubmittedSlug(res.app.slug);
-    router.prefetch("/dashboard");
+    setSubmittedApp({ slug: res.app.slug, status: res.app.status });
   };
 
   return (
@@ -185,15 +168,14 @@ export default function PublishPage() {
           Creator Studio
         </p>
         <h1 className="mt-1 text-3xl font-semibold tracking-tight text-white">
-          Publish an Android App
+          Publish a Real Android App
         </h1>
         <p className="mt-1 text-sm text-white/50">
-          Direct APK uploads are capped at 50 MB on the Supabase free tier. Larger builds? Link GitHub Releases (₹0, up to 2 GB).
+          Icons &amp; screenshots are compressed and saved directly in Firestore. Host your .APK free forever on GitHub Releases (up to 2 GB, ₹0) and paste the HTTPS download URL.
         </p>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-12">
-        {/* Form */}
         <div className="glass-card space-y-6 rounded-[30px] p-6 sm:p-8 lg:col-span-8">
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="block space-y-1.5 sm:col-span-2">
@@ -305,7 +287,6 @@ export default function PublishPage() {
             </label>
           </div>
 
-          {/* Accent Picker */}
           <div className="space-y-2">
             <span className="text-xs font-medium text-white/65">Card Accent Color</span>
             <div className="flex flex-wrap gap-2.5">
@@ -325,7 +306,6 @@ export default function PublishPage() {
             </div>
           </div>
 
-          {/* Icon & Screenshots */}
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-white/20 bg-white/[0.02] p-5 text-center transition-colors hover:border-mint/50">
               <input
@@ -342,7 +322,7 @@ export default function PublishPage() {
               <span className="mt-2 text-xs font-medium text-white/80">
                 {iconFile ? iconFile.name : "Upload App Icon"}
               </span>
-              <span className="mt-0.5 text-[10.5px] text-white/40">PNG/JPG/WebP · Max 2 MB</span>
+              <span className="mt-0.5 text-[10.5px] text-white/40">Auto-compressed WebP</span>
             </label>
 
             <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-white/20 bg-white/[0.02] p-5 text-center transition-colors hover:border-mint/50">
@@ -357,7 +337,7 @@ export default function PublishPage() {
               <span className="mt-2 text-xs font-medium text-white/80">
                 Add Screenshots ({screenshots.length}/{MAX_SCREENSHOTS_COUNT})
               </span>
-              <span className="mt-0.5 text-[10.5px] text-white/40">Up to 6 · Max 5 MB each</span>
+              <span className="mt-0.5 text-[10.5px] text-white/40">Auto-compressed WebP</span>
             </label>
           </div>
 
@@ -381,52 +361,32 @@ export default function PublishPage() {
             </div>
           )}
 
-          {/* APK Upload */}
           <div className="space-y-3 rounded-2xl border border-white/10 bg-black/35 p-4">
-            <label className="flex cursor-pointer items-center justify-between gap-3">
+            <label className="block space-y-1.5">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-white/80">
+                <LinkIcon className="h-3.5 w-3.5 text-mint" />
+                Real HTTPS APK Download URL * (e.g. GitHub Releases)
+              </span>
               <input
-                type="file"
-                accept=".apk,application/vnd.android.package-archive"
-                className="hidden"
-                onChange={(e) => handleApkPick(e.target.files?.[0])}
+                type="url"
+                value={apkUrl}
+                onChange={(e) => setApkUrl(e.target.value)}
+                placeholder="https://github.com/you/app/releases/download/v1.0/app.apk"
+                className="glass-input text-xs"
               />
-              <div className="min-w-0">
-                <div className="text-sm font-medium text-white">
-                  {apkFile ? apkFile.name : "Upload .APK File (Supabase Storage)"}
-                </div>
-                <div className="text-xs text-white/45">
-                  {apkFile
-                    ? `${formatBytes(apkFile.size)} / ${formatBytes(MAX_APK_BYTES)} free cap`
-                    : "Validated client & server-side · max 50 MB"}
-                </div>
-              </div>
-              <span className="btn-glass shrink-0 px-4 py-2 text-xs">Choose APK</span>
             </label>
-
-            {apkFile && (
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                <div
-                  className="h-full rounded-full bg-mint"
-                  style={{ width: `${Math.min(100, (apkFile.size / MAX_APK_BYTES) * 100)}%` }}
-                />
-              </div>
-            )}
-
-            <div className="pt-2 border-t border-white/[0.06]">
-              <label className="block space-y-1.5">
-                <span className="inline-flex items-center gap-1.5 text-xs text-white/55">
-                  <LinkIcon className="h-3.5 w-3.5 text-mint" />
-                  Or External HTTPS APK URL (free alternative for &gt;50 MB APKs)
-                </span>
-                <input
-                  type="url"
-                  value={externalApkUrl}
-                  onChange={(e) => setExternalApkUrl(e.target.value)}
-                  placeholder="https://github.com/you/app/releases/download/v1.0/app.apk"
-                  className="glass-input text-xs"
-                />
-              </label>
-            </div>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-white/55">APK Size in MB (optional)</span>
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                value={apkSizeMb}
+                onChange={(e) => setApkSizeMb(e.target.value)}
+                placeholder="e.g. 14.2"
+                className="glass-input text-xs tabular-nums"
+              />
+            </label>
           </div>
 
           {error && (
@@ -437,24 +397,25 @@ export default function PublishPage() {
 
           <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
             <span className="text-xs text-white/40">
-              All submissions enter the moderation queue before public listing.
+              {profile.role === "admin"
+                ? "Admin submissions publish live immediately."
+                : "Submissions enter the admin approval queue before public listing."}
             </span>
             <SplitConfirm
-              label="Submit for Review"
-              confirmLabel="Submit App"
-              doneLabel="Queued"
+              label="Publish App"
+              confirmLabel="Submit"
+              doneLabel="Saved"
               icon={<Rocket className="h-4 w-4" />}
               onConfirm={handleSubmit}
-              className="max-w-[260px]"
+              className="max-w-[240px]"
             />
           </div>
         </div>
 
-        {/* Live Card Preview */}
         <aside className="space-y-4 lg:col-span-4">
           <div className="sticky top-24 space-y-3">
             <h2 className="text-xs font-semibold uppercase tracking-[0.12em] text-white/40">
-              Live Store Preview
+              Live Card Preview
             </h2>
             <div className="glass-card rounded-3xl p-5 space-y-4">
               <div className="flex items-start gap-3.5">
@@ -477,12 +438,12 @@ export default function PublishPage() {
                 </div>
               </div>
               <p className="text-xs leading-relaxed text-white/65">
-                {tagline || "Your concise tagline will appear here on Home, Discover, and Search."}
+                {tagline || "Your concise tagline will appear on Home, Discover, and Search."}
               </p>
               <div className="flex items-center justify-between border-t border-white/[0.06] pt-3 text-[11px] text-white/45">
                 <span>v{version || "1.0.0"}</span>
-                <span className="rounded-full border border-gold/30 bg-gold/10 px-2 py-0.5 text-gold">
-                  Pending Review
+                <span className="rounded-full border border-mint/30 bg-mint/10 px-2 py-0.5 text-mint">
+                  {profile.role === "admin" ? "Live" : "Pending"}
                 </span>
               </div>
             </div>

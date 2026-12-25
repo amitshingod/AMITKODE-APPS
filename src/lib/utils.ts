@@ -49,7 +49,7 @@ export function isValidHttpsUrl(raw: string): boolean {
   if (!raw.trim()) return true;
   try {
     const u = new URL(raw.trim());
-    return u.protocol === "https:" || u.protocol === "http:";
+    return u.protocol === "https:";
   } catch {
     return false;
   }
@@ -64,7 +64,7 @@ export function validateApkFile(file: File): string | null {
     return "The selected APK file is empty.";
   }
   if (file.size > MAX_APK_BYTES) {
-    return "APK exceeds the 50 MB Supabase free-tier limit. Host it on GitHub Releases and paste the HTTPS link instead.";
+    return "APK exceeds the 50 MB limit. Host it on GitHub Releases and paste the HTTPS link.";
   }
   return null;
 }
@@ -81,45 +81,43 @@ export function validateImageFile(file: File, kind: "icon" | "screenshot"): stri
   return null;
 }
 
-export function getClientFingerprint(): string {
-  if (typeof window === "undefined") return "ssr";
-  const key = "amitkode_client_fp";
-  let existing = window.localStorage.getItem(key);
-  if (!existing) {
-    existing =
-      typeof crypto !== "undefined" && "randomUUID" in crypto
-        ? crypto.randomUUID().slice(0, 16)
-        : Math.random().toString(36).slice(2, 18);
-    window.localStorage.setItem(key, existing);
-  }
-  return existing;
-}
-
 /**
- * Generates a lightweight placeholder manifest text blob when downloading demo apps
- * so preview downloads trigger a real browser file save with zero fake APK binaries.
+ * Compresses an uploaded icon or screenshot in the browser into a compact WebP/JPEG data URL
+ * so real user-uploaded media persists reliably in Firestore free tier (zero credit card needed).
  */
-export function buildDemoManifestBlob(app: {
-  name: string;
-  slug: string;
-  current_version: string;
-  developer_name: string;
-  package_name?: string | null;
-  tagline: string;
-}): Blob {
-  const content = [
-    `AMITKODE Community App Store — Demo Listing Info`,
-    `================================================`,
-    `App Name:    ${app.name}`,
-    `Package:     ${app.package_name || `dev.amitkode.${app.slug}`}`,
-    `Version:     ${app.current_version}`,
-    `Developer:   ${app.developer_name}`,
-    `Summary:     ${app.tagline}`,
-    ``,
-    `NOTE (Honest Preview):`,
-    `This is a demo catalog record seeded to showcase the store UI.`,
-    `No executable APK binary is bundled in demo mode.`,
-    `Connect Supabase and publish your own .apk to serve real Android installs.`,
-  ].join("\n");
-  return new Blob([content], { type: "text/plain;charset=utf-8" });
+export function compressImageToDataUrl(
+  file: File,
+  maxWidth: number,
+  maxHeight: number,
+  quality = 0.78
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const objUrl = URL.createObjectURL(file);
+    img.onload = () => {
+      try {
+        let { width, height } = img;
+        const ratio = Math.min(maxWidth / width, maxHeight / height, 1);
+        width = Math.max(1, Math.round(width * ratio));
+        height = Math.max(1, Math.round(height * ratio));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("Canvas unavailable");
+        ctx.drawImage(img, 0, 0, width, height);
+        const out = canvas.toDataURL("image/webp", quality);
+        URL.revokeObjectURL(objUrl);
+        resolve(out);
+      } catch (err) {
+        URL.revokeObjectURL(objUrl);
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      reject(new Error("Could not decode image file"));
+    };
+    img.src = objUrl;
+  });
 }

@@ -28,17 +28,17 @@ export interface Profile {
 export interface AppVersion {
   id: string;
   app_id: string;
+  owner_id: string;
   version: string;
   changelog: string;
   apk_url?: string | null;
   apk_size_bytes: number;
-  external_apk_url?: string | null;
   created_at: string;
 }
 
 export interface StoreApp {
   id: string;
-  owner_id?: string | null;
+  owner_id: string;
   developer_name: string;
   slug: string;
   name: string;
@@ -52,14 +52,11 @@ export interface StoreApp {
   package_name?: string | null;
   min_android: string;
   apk_url?: string | null;
-  apk_storage_path?: string | null;
   apk_size_bytes: number;
-  external_apk_url?: string | null;
   changelog: string;
   status: AppStatus;
   rejection_reason?: string | null;
   is_featured: boolean;
-  is_demo: boolean;
   downloads_count: number;
   rating_avg: number;
   rating_count: number;
@@ -73,25 +70,26 @@ export interface StoreApp {
 export interface Review {
   id: string;
   app_id: string;
-  user_id?: string | null;
+  user_id: string;
   author_name: string;
   rating: number;
   title: string;
   body: string;
   helpful_count: number;
-  is_demo: boolean;
   created_at: string;
-  reactions?: Record<ReactionType, number>;
-  user_reactions?: ReactionType[];
-  user_helpful?: boolean;
+  updated_at: string;
+  reactions: Record<ReactionType, number>;
+  user_reactions: ReactionType[];
+  user_helpful: boolean;
 }
 
 export interface BugReport {
   id: string;
   app_id: string;
-  app_name?: string;
-  app_slug?: string;
-  reporter_id?: string | null;
+  app_owner_id: string;
+  app_name: string;
+  app_slug: string;
+  reporter_id: string;
   reporter_name: string;
   title: string;
   description: string;
@@ -100,8 +98,8 @@ export interface BugReport {
   severity: BugSeverity;
   status: BugStatus;
   developer_note?: string | null;
-  is_demo: boolean;
   created_at: string;
+  updated_at: string;
 }
 
 export interface StoreNotification {

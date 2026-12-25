@@ -9,15 +9,36 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import {
-  DEMO_APPS,
-  DEMO_BUGS,
-  DEMO_NOTIFICATIONS,
-  DEMO_PENDING_APP,
-  DEMO_REVIEWS,
-} from "@/lib/seed-data";
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+  type User,
+} from "firebase/auth";
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  type Unsubscribe,
+} from "firebase/firestore";
+import {
+  ADMIN_EMAIL,
+  getFirebaseAuth,
+  getFirebaseDb,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from "@/lib/firebase";
 import type {
+  AppVersion,
   BugReport,
   BugSeverity,
   BugStatus,
@@ -28,19 +49,7 @@ import type {
   StoreApp,
   StoreNotification,
 } from "@/lib/types";
-import { getClientFingerprint, slugify } from "@/lib/utils";
-
-const DEMO_STORAGE_KEY = "amitkode_store_demo_v1";
-
-interface DemoState {
-  apps: StoreApp[];
-  reviews: Review[];
-  bugs: BugReport[];
-  bookmarks: string[];
-  notifications: StoreNotification[];
-  profile: Profile | null;
-  lastActionAt: Record<string, number>;
-}
+import { compressImageToDataUrl, slugify } from "@/lib/utils";
 
 interface SubmitAppPayload {
   name: string;
@@ -55,16 +64,17 @@ interface SubmitAppPayload {
   accent_color: string;
   iconFile?: File | null;
   screenshotFiles?: File[];
-  apkFile?: File | null;
-  external_apk_url?: string;
+  apkUrl: string;
+  apkSizeBytes: number;
 }
 
 interface StoreContextValue {
-  isSupabaseLive: boolean;
   loading: boolean;
+  firebaseUser: User | null;
   profile: Profile | null;
-  apps: StoreApp[]; // approved apps visible to public
-  allApps: StoreApp[]; // includes user's own pending/rejected + all for admin
+  authError: string | null;
+  apps: StoreApp[];
+  allApps: StoreApp[];
   bookmarks: string[];
   reviews: Review[];
   bugs: BugReport[];
@@ -75,34 +85,47 @@ interface StoreContextValue {
   updateIsland: (id: string, patch: Partial<IslandAlert>) => void;
   dismissIsland: () => void;
 
-  // Auth
-  sendEmailOtp: (email: string) => Promise<{ ok: boolean; error?: string; demo?: boolean }>;
-  verifyEmailOtp: (
-    email: string,
-    token: string
-  ) => Promise<{ ok: boolean; error?: string }>;
+  // Auth (real Firebase Auth Google Sign-In)
   signInWithGoogle: () => Promise<{ ok: boolean; error?: string }>;
   signOut: () => Promise<void>;
-  updateProfile: (patch: Partial<Pick<Profile, "display_name" | "username" | "bio" | "website_url" | "is_developer" | "avatar_url">>, avatarFile?: File | null) => Promise<{ ok: boolean; error?: string }>;
-  toggleDemoAdminRole: () => void;
+  updateProfile: (
+    patch: Partial<
+      Pick<
+        Profile,
+        "display_name" | "username" | "bio" | "website_url" | "is_developer" | "avatar_url"
+      >
+    >,
+    avatarFile?: File | null
+  ) => Promise<{ ok: boolean; error?: string }>;
 
   // Apps
   getAppBySlug: (slug: string) => StoreApp | undefined;
   submitApp: (payload: SubmitAppPayload) => Promise<{ ok: boolean; app?: StoreApp; error?: string }>;
   updateApp: (appId: string, patch: Partial<StoreApp>) => Promise<{ ok: boolean; error?: string }>;
   deleteApp: (appId: string) => Promise<{ ok: boolean; error?: string }>;
-  publishNewVersion: (appId: string, version: string, changelog: string, apkFile?: File | null, externalUrl?: string) => Promise<{ ok: boolean; error?: string }>;
+  publishNewVersion: (
+    appId: string,
+    version: string,
+    changelog: string,
+    apkUrl: string,
+    apkSizeBytes: number
+  ) => Promise<{ ok: boolean; error?: string }>;
   approveApp: (appId: string) => Promise<{ ok: boolean; error?: string }>;
   rejectApp: (appId: string, reason: string) => Promise<{ ok: boolean; error?: string }>;
   toggleFeatured: (appId: string) => Promise<{ ok: boolean; error?: string }>;
-  recordDownload: (appId: string) => Promise<number>;
+  recordDownload: (appId: string) => Promise<void>;
 
   // Engagement
   toggleBookmark: (appId: string) => Promise<void>;
   getAppReviews: (appId: string) => Review[];
-  submitReview: (appId: string, rating: number, title: string, body: string) => Promise<{ ok: boolean; error?: string }>;
-  toggleReaction: (reviewId: string, reaction: ReactionType) => Promise<void>;
-  toggleHelpful: (reviewId: string) => Promise<void>;
+  submitReview: (
+    appId: string,
+    rating: number,
+    title: string,
+    body: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  toggleReaction: (reviewId: string, appId: string, reaction: ReactionType) => Promise<void>;
+  toggleHelpful: (reviewId: string, appId: string) => Promise<void>;
   submitBugReport: (payload: {
     app_id: string;
     title: string;
@@ -111,7 +134,11 @@ interface StoreContextValue {
     app_version: string;
     severity: BugSeverity;
   }) => Promise<{ ok: boolean; error?: string }>;
-  updateBugStatus: (bugId: string, status: BugStatus, note?: string) => Promise<{ ok: boolean; error?: string }>;
+  updateBugStatus: (
+    bugId: string,
+    status: BugStatus,
+    note?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   markNotificationRead: (id: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
   refreshData: () => Promise<void>;
@@ -123,79 +150,31 @@ function emptyReactions(): Record<ReactionType, number> {
   return { love: 0, fire: 0, star: 0, like: 0, sparkles: 0 };
 }
 
-function loadDemoState(): DemoState {
-  if (typeof window === "undefined") {
-    return {
-      apps: [...DEMO_APPS, DEMO_PENDING_APP],
-      reviews: DEMO_REVIEWS,
-      bugs: DEMO_BUGS,
-      bookmarks: ["demo-pulse-focus", "demo-termbox"],
-      notifications: DEMO_NOTIFICATIONS,
-      profile: null,
-      lastActionAt: {},
-    };
-  }
-  try {
-    const raw = window.localStorage.getItem(DEMO_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as DemoState;
-      if (Array.isArray(parsed.apps) && parsed.apps.length > 0) {
-        return parsed;
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return {
-    apps: [...DEMO_APPS, DEMO_PENDING_APP],
-    reviews: DEMO_REVIEWS,
-    bugs: DEMO_BUGS,
-    bookmarks: ["demo-pulse-focus", "demo-termbox"],
-    notifications: DEMO_NOTIFICATIONS,
-    profile: null,
-    lastActionAt: {},
-  };
-}
-
-function fileToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("Could not read image"));
-    reader.readAsDataURL(file);
-  });
+function isAdminUser(u: User | null): boolean {
+  return Boolean(u && u.emailVerified && u.email === ADMIN_EMAIL);
 }
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const isSupabaseLive = isSupabaseConfigured;
-  const supabase = useMemo(() => getSupabaseBrowserClient(), []);
-
   const [loading, setLoading] = useState(true);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
-  const [allApps, setAllApps] = useState<StoreApp[]>([...DEMO_APPS, DEMO_PENDING_APP]);
-  const [reviews, setReviews] = useState<Review[]>(DEMO_REVIEWS);
-  const [bugs, setBugs] = useState<BugReport[]>(DEMO_BUGS);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [publicAppsRaw, setPublicAppsRaw] = useState<Record<string, unknown>[]>([]);
+  const [ownAppsRaw, setOwnAppsRaw] = useState<Record<string, unknown>[]>([]);
+  const [adminAppsRaw, setAdminAppsRaw] = useState<Record<string, unknown>[]>([]);
+  const [versionsRaw, setVersionsRaw] = useState<AppVersion[]>([]);
+  const [reviewsRaw, setReviewsRaw] = useState<Record<string, unknown>[]>([]);
+  const [reactionsRaw, setReactionsRaw] = useState<Record<string, unknown>[]>([]);
+  const [helpfulRaw, setHelpfulRaw] = useState<Record<string, unknown>[]>([]);
+  const [downloadsRaw, setDownloadsRaw] = useState<Record<string, unknown>[]>([]);
   const [bookmarks, setBookmarks] = useState<string[]>([]);
+  const [bugs, setBugs] = useState<BugReport[]>([]);
   const [notifications, setNotifications] = useState<StoreNotification[]>([]);
   const [islandAlert, setIslandAlert] = useState<IslandAlert | null>(null);
-  const lastActionRef = useRef<Record<string, number>>({});
-  const islandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const demoHydratedRef = useRef(false);
 
-  const persistDemo = useCallback((next: Partial<DemoState>) => {
-    if (isSupabaseLive || typeof window === "undefined") return;
-    try {
-      const current = loadDemoState();
-      const merged: DemoState = {
-        ...current,
-        ...next,
-        lastActionAt: lastActionRef.current,
-      };
-      window.localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(merged));
-    } catch {
-      // quota exceeded fallback — keep in-memory state
-    }
-  }, [isSupabaseLive]);
+  const islandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastActionRef = useRef<Record<string, number>>({});
 
   const dismissIsland = useCallback(() => {
     if (islandTimerRef.current) {
@@ -207,16 +186,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const pushIsland = useCallback((alert: Omit<IslandAlert, "id">): string => {
     const id = `isl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    if (islandTimerRef.current) {
-      clearTimeout(islandTimerRef.current);
-      islandTimerRef.current = null;
-    }
+    if (islandTimerRef.current) clearTimeout(islandTimerRef.current);
     setIslandAlert({ ...alert, id });
     if (alert.durationMs !== 0) {
-      const dur = alert.durationMs ?? 3600;
       islandTimerRef.current = setTimeout(() => {
         setIslandAlert((curr) => (curr?.id === id ? null : curr));
-      }, dur);
+      }, alert.durationMs ?? 3600);
     }
     return id;
   }, []);
@@ -239,137 +214,375 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return true;
   }, []);
 
-  const refreshData = useCallback(async () => {
-    if (!isSupabaseLive || !supabase) {
-      const demo = loadDemoState();
-      setAllApps(demo.apps);
-      setReviews(demo.reviews);
-      setBugs(demo.bugs);
-      setBookmarks(demo.bookmarks);
-      setNotifications(demo.notifications);
-      setProfile(demo.profile);
-      demoHydratedRef.current = true;
-      setLoading(false);
-      return;
-    }
+  // Ensure signed-in user has profile docs in users/{uid} & users_private/{uid}
+  const syncUserProfile = useCallback(async (user: User): Promise<Profile | null> => {
+    const db = getFirebaseDb();
+    const userRef = doc(db, "users", user.uid);
+    const privRef = doc(db, "users_private", user.uid);
 
     try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      const snap = await getDoc(userRef);
+      const nowIso = new Date().toISOString();
 
-      let activeProfile: Profile | null = null;
-      if (user) {
-        const { data: pData } = await supabase
-          .from("profiles")
-          .select("*")
-          .eq("id", user.id)
-          .maybeSingle();
-        if (pData) activeProfile = pData as Profile;
+      if (!snap.exists()) {
+        const baseName = user.displayName || user.email?.split("@")[0] || "Community Member";
+        const baseSlug = slugify(baseName.replace(/\s+/g, "_")).replace(/-/g, "_") || "member";
+        const username = `${baseSlug.slice(0, 22)}_${user.uid.slice(0, 5).toLowerCase()}`;
+        const initialRole: Profile["role"] = isAdminUser(user) ? "admin" : "user";
+
+        const newDoc = {
+          uid: user.uid,
+          username,
+          displayName: baseName.slice(0, 80),
+          photoURL: user.photoURL || "",
+          bio: "",
+          websiteUrl: "",
+          isDeveloper: isAdminUser(user),
+          developerBadge: isAdminUser(user) ? "Store Founder" : "",
+          role: initialRole,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        await setDoc(userRef, newDoc);
+
+        if (user.email && user.emailVerified) {
+          await setDoc(privRef, {
+            uid: user.uid,
+            email: user.email,
+            createdAt: nowIso,
+          });
+        }
+
+        return {
+          id: user.uid,
+          email: user.email,
+          username: newDoc.username,
+          display_name: newDoc.displayName,
+          avatar_url: newDoc.photoURL || null,
+          bio: newDoc.bio,
+          role: initialRole,
+          is_developer: newDoc.isDeveloper,
+          developer_badge: newDoc.developerBadge || null,
+          website_url: newDoc.websiteUrl || null,
+          created_at: newDoc.createdAt,
+        };
       }
-      setProfile(activeProfile);
 
-      const { data: appRows } = await supabase
-        .from("apps")
-        .select("*, versions:app_versions(*)")
-        .order("created_at", { ascending: false });
+      const d = snap.data();
+      const effectiveRole = isAdminUser(user) ? "admin" : (d.role as Profile["role"]) || "user";
+      return {
+        id: user.uid,
+        email: user.email,
+        username: String(d.username || "member"),
+        display_name: String(d.displayName || user.displayName || "Community Member"),
+        avatar_url: d.photoURL ? String(d.photoURL) : user.photoURL || null,
+        bio: String(d.bio || ""),
+        role: effectiveRole,
+        is_developer: Boolean(d.isDeveloper || isAdminUser(user)),
+        developer_badge: d.developerBadge ? String(d.developerBadge) : null,
+        website_url: d.websiteUrl ? String(d.websiteUrl) : null,
+        created_at: String(d.createdAt || nowIso),
+      };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+    }
+  }, []);
 
-      if (appRows && appRows.length > 0) {
-        setAllApps(
-          appRows.map((a) => ({
-            ...a,
-            tags: Array.isArray(a.tags) ? a.tags : [],
-            screenshots: Array.isArray(a.screenshots) ? a.screenshots : [],
-            rating_avg: Number(a.rating_avg ?? 0),
-            downloads_count: Number(a.downloads_count ?? 0),
-            apk_size_bytes: Number(a.apk_size_bytes ?? 0),
-          })) as StoreApp[]
+  // Load public approved catalog + engagement aggregates
+  const loadPublicCatalog = useCallback(async () => {
+    const db = getFirebaseDb();
+    try {
+      const [appsSnap, revSnap, rxSnap, hvSnap, dlSnap, verSnap] = await Promise.all([
+        getDocs(query(collection(db, "apps"), where("status", "==", "approved"))),
+        getDocs(collection(db, "reviews")),
+        getDocs(collection(db, "reviewReactions")),
+        getDocs(collection(db, "reviewHelpful")),
+        getDocs(collection(db, "downloads")),
+        getDocs(query(collection(db, "appVersions"), where("appStatus", "==", "approved"))),
+      ]);
+
+      setPublicAppsRaw(appsSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      setReviewsRaw(revSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      setReactionsRaw(rxSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      setHelpfulRaw(hvSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      setDownloadsRaw(dlSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      setVersionsRaw(
+        verSnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id,
+            app_id: String(x.appId || ""),
+            owner_id: String(x.ownerId || ""),
+            version: String(x.version || ""),
+            changelog: String(x.changelog || ""),
+            apk_url: x.apkUrl ? String(x.apkUrl) : null,
+            apk_size_bytes: Number(x.apkSizeBytes || 0),
+            created_at: String(x.createdAt || new Date().toISOString()),
+          };
+        })
+      );
+    } catch (err) {
+      console.error("Error loading public catalog:", err);
+    }
+  }, []);
+
+  const refreshData = useCallback(async () => {
+    await loadPublicCatalog();
+    const auth = getFirebaseAuth();
+    const user = auth.currentUser;
+    if (!user) return;
+    const db = getFirebaseDb();
+    try {
+      const p = await syncUserProfile(user);
+      setProfile(p);
+
+      const ownSnap = await getDocs(
+        query(collection(db, "apps"), where("ownerId", "==", user.uid))
+      );
+      setOwnAppsRaw(ownSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+
+      if (isAdminUser(user)) {
+        const allSnap = await getDocs(collection(db, "apps"));
+        setAdminAppsRaw(allSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      }
+    } catch (err) {
+      console.error("Refresh user data error:", err);
+    }
+  }, [loadPublicCatalog, syncUserProfile]);
+
+  // Subscribe to Auth state & scoped realtime Firestore listeners
+  useEffect(() => {
+    const auth = getFirebaseAuth();
+    const db = getFirebaseDb();
+    const unsubs: Unsubscribe[] = [];
+
+    loadPublicCatalog().finally(() => setLoading(false));
+
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      // Clear previous scoped listeners
+      while (unsubs.length > 0) {
+        const fn = unsubs.pop();
+        fn?.();
+      }
+
+      setFirebaseUser(user);
+      if (!user) {
+        setProfile(null);
+        setOwnAppsRaw([]);
+        setAdminAppsRaw([]);
+        setBookmarks([]);
+        setBugs([]);
+        setNotifications([]);
+        return;
+      }
+
+      try {
+        const p = await syncUserProfile(user);
+        setProfile(p);
+      } catch (err) {
+        console.error("Profile sync failed:", err);
+      }
+
+      // User's own apps (pending, approved, rejected)
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, "apps"), where("ownerId", "==", user.uid)),
+          (snap) => setOwnAppsRaw(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+          (err) => handleFirestoreError(err, OperationType.LIST, "apps")
+        )
+      );
+
+      // Bookmarks
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, "bookmarks"), where("userId", "==", user.uid)),
+          (snap) => setBookmarks(snap.docs.map((d) => String(d.data().appId))),
+          (err) => handleFirestoreError(err, OperationType.LIST, "bookmarks")
+        )
+      );
+
+      // Notifications
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, "notifications"), where("userId", "==", user.uid)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => {
+                const x = d.data();
+                return {
+                  id: d.id,
+                  user_id: String(x.userId || ""),
+                  type: x.type as StoreNotification["type"],
+                  title: String(x.title || ""),
+                  message: String(x.message || ""),
+                  app_id: x.appId ? String(x.appId) : null,
+                  app_slug: x.appSlug ? String(x.appSlug) : null,
+                  is_read: Boolean(x.isRead),
+                  created_at: String(x.createdAt || new Date().toISOString()),
+                };
+              })
+              .sort((a, b) => b.created_at.localeCompare(a.created_at));
+            setNotifications(list);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, "notifications")
+        )
+      );
+
+      // Bugs: admin sees all; regular users see bugs on their own apps + bugs they reported
+      if (isAdminUser(user)) {
+        unsubs.push(
+          onSnapshot(
+            collection(db, "apps"),
+            (snap) => setAdminAppsRaw(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+            (err) => handleFirestoreError(err, OperationType.LIST, "apps")
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            collection(db, "bugReports"),
+            (snap) => {
+              const list = snap.docs
+                .map((d) => mapBug(d.id, d.data()))
+                .sort((a, b) => b.created_at.localeCompare(a.created_at));
+              setBugs(list);
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "bugReports")
+          )
         );
       } else {
-        setAllApps([]);
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, "bugReports"), where("appOwnerId", "==", user.uid)),
+            (snap) => {
+              const ownerBugs = snap.docs.map((d) => mapBug(d.id, d.data()));
+              setBugs((prev) => {
+                const map = new Map<string, BugReport>();
+                for (const b of prev) if (b.reporter_id === user.uid) map.set(b.id, b);
+                for (const b of ownerBugs) map.set(b.id, b);
+                return Array.from(map.values()).sort((a, b) => b.created_at.localeCompare(a.created_at));
+              });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "bugReports")
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, "bugReports"), where("reporterId", "==", user.uid)),
+            (snap) => {
+              const repBugs = snap.docs.map((d) => mapBug(d.id, d.data()));
+              setBugs((prev) => {
+                const map = new Map<string, BugReport>();
+                for (const b of prev) if (b.app_owner_id === user.uid) map.set(b.id, b);
+                for (const b of repBugs) map.set(b.id, b);
+                return Array.from(map.values()).sort((a, b) => b.created_at.localeCompare(a.created_at));
+              });
+            },
+            (err) => handleFirestoreError(err, OperationType.LIST, "bugReports")
+          )
+        );
       }
+    });
 
-      const { data: revRows } = await supabase
-        .from("reviews")
-        .select("*")
-        .order("created_at", { ascending: false });
+    return () => {
+      unsubAuth();
+      while (unsubs.length > 0) unsubs.pop()?.();
+    };
+  }, [loadPublicCatalog, syncUserProfile]);
 
-      const { data: rxRows } = await supabase.from("review_reactions").select("*");
-      const { data: hvRows } = await supabase.from("review_helpful_votes").select("*");
+  // Compute enriched real StoreApp records with live rating & download aggregates
+  const allApps = useMemo<StoreApp[]>(() => {
+    const merged = new Map<string, Record<string, unknown>>();
+    for (const a of publicAppsRaw) merged.set(String(a.id), a);
+    for (const a of ownAppsRaw) merged.set(String(a.id), a);
+    for (const a of adminAppsRaw) merged.set(String(a.id), a);
 
-      const mappedReviews: Review[] = (revRows ?? []).map((r) => {
-        const rxs = (rxRows ?? []).filter((x) => x.review_id === r.id);
+    return Array.from(merged.values())
+      .map((a) => {
+        const id = String(a.id);
+        const appRevs = reviewsRaw.filter((r) => String(r.appId) === id);
+        const ratingCount = appRevs.length;
+        const ratingAvg =
+          ratingCount > 0
+            ? Number(
+                (
+                  appRevs.reduce((s, r) => s + Number(r.rating || 0), 0) / ratingCount
+                ).toFixed(1)
+              )
+            : 0;
+        const dlCount = downloadsRaw.filter((d) => String(d.appId) === id).length;
+        const vers = versionsRaw
+          .filter((v) => v.app_id === id)
+          .sort((x, y) => y.created_at.localeCompare(x.created_at));
+
+        return {
+          id,
+          owner_id: String(a.ownerId || ""),
+          developer_name: String(a.developerName || "Developer"),
+          slug: String(a.slug || id),
+          name: String(a.name || "Untitled"),
+          tagline: String(a.tagline || ""),
+          description: String(a.description || ""),
+          category: String(a.category || "Utilities"),
+          tags: Array.isArray(a.tags) ? a.tags.map(String) : [],
+          icon_url: a.iconUrl ? String(a.iconUrl) : null,
+          screenshots: Array.isArray(a.screenshots) ? a.screenshots.map(String) : [],
+          current_version: String(a.currentVersion || "1.0.0"),
+          package_name: a.packageName ? String(a.packageName) : null,
+          min_android: String(a.minAndroid || "9.0"),
+          apk_url: a.apkUrl ? String(a.apkUrl) : null,
+          apk_size_bytes: Number(a.apkSizeBytes || 0),
+          changelog: String(a.changelog || ""),
+          status: (a.status as StoreApp["status"]) || "pending",
+          rejection_reason: a.rejectionReason ? String(a.rejectionReason) : null,
+          is_featured: Boolean(a.isFeatured),
+          downloads_count: dlCount,
+          rating_avg: ratingAvg,
+          rating_count: ratingCount,
+          accent_color: String(a.accentColor || "#2EE59D"),
+          created_at: String(a.createdAt || new Date().toISOString()),
+          updated_at: String(a.updatedAt || new Date().toISOString()),
+          published_at: a.publishedAt ? String(a.publishedAt) : null,
+          versions: vers,
+        } satisfies StoreApp;
+      })
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }, [publicAppsRaw, ownAppsRaw, adminAppsRaw, reviewsRaw, downloadsRaw, versionsRaw]);
+
+  const apps = useMemo(() => allApps.filter((a) => a.status === "approved"), [allApps]);
+
+  const reviews = useMemo<Review[]>(() => {
+    const uid = firebaseUser?.uid;
+    return reviewsRaw
+      .map((r) => {
+        const rid = String(r.id);
         const counts = emptyReactions();
         const mine: ReactionType[] = [];
-        for (const x of rxs) {
-          const rt = x.reaction as ReactionType;
-          if (rt in counts) counts[rt] += 1;
-          if (user && x.user_id === user.id) mine.push(rt);
+        for (const rx of reactionsRaw) {
+          if (String(rx.reviewId) !== rid) continue;
+          const t = String(rx.reaction) as ReactionType;
+          if (t in counts) counts[t] += 1;
+          if (uid && String(rx.userId) === uid) mine.push(t);
         }
-        const hvs = (hvRows ?? []).filter((h) => h.review_id === r.id);
-        const userHelpful = Boolean(user && hvs.some((h) => h.user_id === user.id));
+        const hvs = helpfulRaw.filter((h) => String(h.reviewId) === rid);
+        const userHelpful = Boolean(uid && hvs.some((h) => String(h.userId) === uid));
         return {
-          ...r,
+          id: rid,
+          app_id: String(r.appId || ""),
+          user_id: String(r.userId || ""),
+          author_name: String(r.authorName || "User"),
+          rating: Number(r.rating || 5),
+          title: String(r.title || ""),
+          body: String(r.body || ""),
+          helpful_count: hvs.length,
+          created_at: String(r.createdAt || new Date().toISOString()),
+          updated_at: String(r.updatedAt || new Date().toISOString()),
           reactions: counts,
           user_reactions: mine,
           user_helpful: userHelpful,
-        } as Review;
-      });
-      setReviews(mappedReviews);
-
-      if (user) {
-        const [{ data: bmRows }, { data: nRows }, { data: bugRows }] = await Promise.all([
-          supabase.from("bookmarks").select("app_id").eq("user_id", user.id),
-          supabase
-            .from("notifications")
-            .select("*")
-            .eq("user_id", user.id)
-            .order("created_at", { ascending: false })
-            .limit(50),
-          supabase
-            .from("bug_reports")
-            .select("*, apps(name, slug)")
-            .order("created_at", { ascending: false }),
-        ]);
-        setBookmarks((bmRows ?? []).map((b) => b.app_id as string));
-        setNotifications((nRows ?? []) as StoreNotification[]);
-        setBugs(
-          (bugRows ?? []).map((b) => ({
-            ...b,
-            app_name: (b.apps as { name?: string } | null)?.name,
-            app_slug: (b.apps as { slug?: string } | null)?.slug,
-          })) as BugReport[]
-        );
-      } else {
-        setBookmarks([]);
-        setNotifications([]);
-        setBugs([]);
-      }
-    } catch (err) {
-      console.error("Failed loading store data:", err);
-    } finally {
-      setLoading(false);
-    }
-  }, [isSupabaseLive, supabase]);
-
-  useEffect(() => {
-    refreshData();
-    if (!isSupabaseLive || !supabase) return;
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange(() => {
-      refreshData();
-    });
-    return () => {
-      subscription.unsubscribe();
-    };
-  }, [isSupabaseLive, supabase, refreshData]);
-
-  // Keep approved apps list sorted cleanly
-  const apps = useMemo(
-    () => allApps.filter((a) => a.status === "approved"),
-    [allApps]
-  );
+        };
+      })
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }, [reviewsRaw, reactionsRaw, helpfulRaw, firebaseUser]);
 
   const unreadCount = useMemo(
     () => notifications.filter((n) => !n.is_read).length,
@@ -382,117 +595,40 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   // ---------------- AUTH ----------------
-  const sendEmailOtp = useCallback(
-    async (email: string) => {
-      const clean = email.trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
-        return { ok: false, error: "Please enter a valid email address." };
-      }
-      if (!isSupabaseLive || !supabase) {
-        pushIsland({
-          title: "Demo OTP Ready",
-          subtitle: "Preview mode — enter any 4 digits",
-          tone: "mint",
-        });
-        return { ok: true, demo: true };
-      }
-      const { error } = await supabase.auth.signInWithOtp({
-        email: clean,
-        options: {
-          shouldCreateUser: true,
-          emailRedirectTo: `${window.location.origin}/auth/callback`,
-        },
-      });
-      if (error) return { ok: false, error: error.message };
-      pushIsland({
-        title: "Code Sent",
-        subtitle: `Check ${clean} inbox`,
-        tone: "mint",
-      });
-      return { ok: true };
-    },
-    [isSupabaseLive, supabase, pushIsland]
-  );
-
-  const verifyEmailOtp = useCallback(
-    async (email: string, token: string) => {
-      const cleanEmail = email.trim().toLowerCase();
-      const cleanToken = token.replace(/\D/g, "");
-      if (!isSupabaseLive || !supabase) {
-        const displayName = cleanEmail.split("@")[0].replace(/[._-]/g, " ");
-        const prettyName = displayName.replace(/\b\w/g, (c) => c.toUpperCase());
-        const demoProfile: Profile = {
-          id: "demo-user-local",
-          email: cleanEmail,
-          username: slugify(displayName) || "community_dev",
-          display_name: prettyName || "Community Dev",
-          bio: "Indie Android creator exploring AMITKODE Store (Demo Preview).",
-          role: "developer",
-          is_developer: true,
-          developer_badge: "Community Creator",
-          created_at: new Date().toISOString(),
-        };
-        setProfile(demoProfile);
-        persistDemo({ profile: demoProfile });
-        pushIsland({
-          title: "Signed In (Demo)",
-          subtitle: prettyName,
-          tone: "mint",
-        });
-        return { ok: true };
-      }
-      const { error } = await supabase.auth.verifyOtp({
-        email: cleanEmail,
-        token: cleanToken,
-        type: "email",
-      });
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({
-        title: "Verified & Signed In",
-        subtitle: cleanEmail,
-        tone: "mint",
-      });
-      return { ok: true };
-    },
-    [isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
-  );
-
   const signInWithGoogle = useCallback(async () => {
-    if (!isSupabaseLive || !supabase) {
-      pushIsland({
-        title: "Google OAuth Needs Supabase",
-        subtitle: "Add env keys to enable live Google login",
-        tone: "gold",
-        durationMs: 4500,
-      });
-      return {
-        ok: false,
-        error: "Google OAuth requires live Supabase credentials in .env.local. Use Email OTP demo mode to preview every screen now.",
-      };
+    setAuthError(null);
+    if (typeof window !== "undefined" && window.location.hostname === "127.0.0.1") {
+      const next = new URL(window.location.href);
+      next.hostname = "localhost";
+      window.location.replace(next.toString());
+      return { ok: false, error: "Redirecting to localhost for Google Sign-In..." };
     }
-    const { error } = await supabase.auth.signInWithOAuth({
-      provider: "google",
-      options: {
-        redirectTo: `${window.location.origin}/auth/callback`,
-      },
-    });
-    if (error) return { ok: false, error: error.message };
-    return { ok: true };
-  }, [isSupabaseLive, supabase, pushIsland]);
+    try {
+      const auth = getFirebaseAuth();
+      const cred = await signInWithPopup(auth, googleProvider);
+      const p = await syncUserProfile(cred.user);
+      setProfile(p);
+      pushIsland({
+        title: "Signed In",
+        subtitle: p?.display_name || cred.user.email || "",
+        tone: "mint",
+      });
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Google Sign-In failed.";
+      setAuthError(msg);
+      pushIsland({ title: "Sign-In Cancelled", subtitle: "Try again in browser", tone: "danger" });
+      return { ok: false, error: msg };
+    }
+  }, [syncUserProfile, pushIsland]);
 
   const signOut = useCallback(async () => {
-    if (isSupabaseLive && supabase) {
-      await supabase.auth.signOut();
-      setProfile(null);
-      setBookmarks([]);
-      setNotifications([]);
-    } else {
-      setProfile(null);
-      persistDemo({ profile: null });
-    }
+    await firebaseSignOut(getFirebaseAuth());
+    setProfile(null);
+    setBookmarks([]);
+    setNotifications([]);
     pushIsland({ title: "Signed Out", tone: "neutral" });
-  }, [isSupabaseLive, supabase, persistDemo, pushIsland]);
+  }, [pushIsland]);
 
   const updateProfile = useCallback(
     async (
@@ -504,310 +640,188 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       >,
       avatarFile?: File | null
     ) => {
-      if (!profile) return { ok: false, error: "Sign in first." };
-      let avatarUrl = patch.avatar_url ?? profile.avatar_url;
+      const auth = getFirebaseAuth();
+      const user = auth.currentUser;
+      if (!user || !profile) return { ok: false, error: "Sign in first." };
 
-      if (!isSupabaseLive || !supabase) {
+      try {
+        let photoURL = patch.avatar_url ?? profile.avatar_url ?? "";
         if (avatarFile) {
-          avatarUrl = await fileToDataUrl(avatarFile);
+          photoURL = await compressImageToDataUrl(avatarFile, 256, 256, 0.8);
         }
-        const updated: Profile = {
-          ...profile,
-          ...patch,
-          avatar_url: avatarUrl,
-          developer_badge:
-            patch.is_developer ?? profile.is_developer
-              ? profile.developer_badge || "Community Creator"
-              : null,
-        };
+        const nowIso = new Date().toISOString();
+        const username = (patch.username ?? profile.username)
+          .toLowerCase()
+          .replace(/[^a-z0-9_.-]/g, "")
+          .slice(0, 36);
+        if (username.length < 3) {
+          return { ok: false, error: "Username must be at least 3 valid characters." };
+        }
+        await updateDoc(doc(getFirebaseDb(), "users", user.uid), {
+          displayName: (patch.display_name ?? profile.display_name).slice(0, 80),
+          username,
+          bio: (patch.bio ?? profile.bio).slice(0, 400),
+          websiteUrl: (patch.website_url ?? profile.website_url ?? "").slice(0, 512),
+          isDeveloper: Boolean(patch.is_developer ?? profile.is_developer),
+          photoURL,
+          updatedAt: nowIso,
+        });
+        const updated = await syncUserProfile(user);
         setProfile(updated);
-        persistDemo({ profile: updated });
         pushIsland({ title: "Profile Updated", tone: "mint" });
         return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not update profile.";
+        return { ok: false, error: msg };
       }
-
-      if (avatarFile) {
-        const ext = avatarFile.name.split(".").pop() || "png";
-        const path = `${profile.id}/avatar-${Date.now()}.${ext}`;
-        const { error: upErr } = await supabase.storage
-          .from("app-icons")
-          .upload(path, avatarFile, { upsert: true });
-        if (upErr) return { ok: false, error: upErr.message };
-        const { data: pub } = supabase.storage.from("app-icons").getPublicUrl(path);
-        avatarUrl = pub.publicUrl;
-      }
-
-      const { error } = await supabase
-        .from("profiles")
-        .update({
-          display_name: patch.display_name ?? profile.display_name,
-          username: patch.username ?? profile.username,
-          bio: patch.bio ?? profile.bio,
-          website_url: patch.website_url ?? profile.website_url,
-          is_developer: patch.is_developer ?? profile.is_developer,
-          avatar_url: avatarUrl,
-        })
-        .eq("id", profile.id);
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({ title: "Profile Saved", tone: "mint" });
-      return { ok: true };
     },
-    [profile, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [profile, syncUserProfile, pushIsland]
   );
-
-  const toggleDemoAdminRole = useCallback(() => {
-    if (isSupabaseLive) return;
-    if (!profile) {
-      const adminProfile: Profile = {
-        id: "demo-admin-local",
-        email: "admin@amitkode.dev",
-        username: "amitkode_admin",
-        display_name: "Amit (Demo Admin)",
-        bio: "Store moderator preview account.",
-        role: "admin",
-        is_developer: true,
-        developer_badge: "Store Founder",
-        created_at: new Date().toISOString(),
-      };
-      setProfile(adminProfile);
-      persistDemo({ profile: adminProfile });
-      pushIsland({ title: "Admin Preview Active", subtitle: "Local demo only", tone: "mint" });
-      return;
-    }
-    const nextRole = profile.role === "admin" ? "developer" : "admin";
-    const updated: Profile = { ...profile, role: nextRole };
-    setProfile(updated);
-    persistDemo({ profile: updated });
-    pushIsland({
-      title: nextRole === "admin" ? "Admin Preview Enabled" : "Developer Mode",
-      tone: nextRole === "admin" ? "mint" : "neutral",
-    });
-  }, [isSupabaseLive, profile, persistDemo, pushIsland]);
 
   // ---------------- APPS ----------------
   const submitApp = useCallback(
     async (payload: SubmitAppPayload) => {
-      if (!profile) return { ok: false, error: "Please sign in before publishing an app." };
-      if (!checkCooldown("submit_app", 2500)) {
+      const user = getFirebaseAuth().currentUser;
+      if (!user || !profile) return { ok: false, error: "Please sign in with Google first." };
+      if (!checkCooldown("submit_app", 2000)) {
         return { ok: false, error: "Please wait a moment before submitting again." };
       }
 
+      const db = getFirebaseDb();
       const baseSlug = slugify(payload.name) || `app-${Date.now()}`;
       const uniqueSlug = allApps.some((a) => a.slug === baseSlug)
         ? `${baseSlug}-${Math.random().toString(36).slice(2, 5)}`
         : baseSlug;
 
-      if (!isSupabaseLive || !supabase) {
-        const iconUrl = payload.iconFile ? await fileToDataUrl(payload.iconFile) : null;
-        const shotUrls = payload.screenshotFiles
-          ? await Promise.all(payload.screenshotFiles.map(fileToDataUrl))
-          : [];
-        const newApp: StoreApp = {
-          id: `demo-app-${Date.now()}`,
-          owner_id: profile.id,
-          developer_name: profile.display_name,
-          slug: uniqueSlug,
-          name: payload.name.trim(),
-          tagline: payload.tagline.trim(),
-          description: payload.description.trim(),
-          category: payload.category,
-          tags: payload.tags,
-          icon_url: iconUrl,
-          screenshots: shotUrls,
-          current_version: payload.current_version.trim(),
-          package_name: payload.package_name?.trim() || `dev.community.${uniqueSlug}`,
-          min_android: payload.min_android,
-          apk_url: null,
-          apk_size_bytes: payload.apkFile?.size ?? 0,
-          external_apk_url: payload.external_apk_url?.trim() || null,
-          changelog: payload.changelog.trim() || "Initial community release.",
-          status: "pending",
-          is_featured: false,
-          is_demo: true,
-          downloads_count: 0,
-          rating_avg: 0,
-          rating_count: 0,
-          accent_color: payload.accent_color,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-          versions: [
-            {
-              id: `v-${Date.now()}`,
-              app_id: "",
-              version: payload.current_version.trim(),
-              changelog: payload.changelog.trim() || "Initial release.",
-              apk_size_bytes: payload.apkFile?.size ?? 0,
-              external_apk_url: payload.external_apk_url?.trim() || null,
-              created_at: new Date().toISOString(),
-            },
-          ],
-        };
-        const nextApps = [newApp, ...allApps];
-        const nextNotifs: StoreNotification[] = [
-          {
-            id: `n-${Date.now()}`,
-            user_id: profile.id,
-            type: "new_version",
-            title: "Submitted for Review",
-            message: `${newApp.name} v${newApp.current_version} is queued in the Admin Panel.`,
-            app_id: newApp.id,
-            app_slug: newApp.slug,
-            is_read: false,
-            created_at: new Date().toISOString(),
-          },
-          ...notifications,
-        ];
-        setAllApps(nextApps);
-        setNotifications(nextNotifs);
-        persistDemo({ apps: nextApps, notifications: nextNotifs });
-        pushIsland({
-          title: "Sent to Review Queue",
-          subtitle: `${newApp.name} · Pending`,
-          tone: "mint",
-          kind: "approval",
-        });
-        return { ok: true, app: newApp };
-      }
-
       try {
-        let iconUrl: string | null = null;
+        let iconUrl = "";
         if (payload.iconFile) {
-          const ext = payload.iconFile.name.split(".").pop() || "png";
-          const path = `${profile.id}/${uniqueSlug}-icon-${Date.now()}.${ext}`;
-          const { error: iErr } = await supabase.storage.from("app-icons").upload(path, payload.iconFile);
-          if (iErr) return { ok: false, error: `Icon upload failed: ${iErr.message}` };
-          iconUrl = supabase.storage.from("app-icons").getPublicUrl(path).data.publicUrl;
+          iconUrl = await compressImageToDataUrl(payload.iconFile, 256, 256, 0.72);
+        }
+        const screenshots: string[] = [];
+        for (const f of (payload.screenshotFiles ?? []).slice(0, 6)) {
+          const data = await compressImageToDataUrl(f, 420, 746, 0.65);
+          screenshots.push(data);
         }
 
-        const screenshotUrls: string[] = [];
-        for (const [idx, file] of (payload.screenshotFiles ?? []).entries()) {
-          const ext = file.name.split(".").pop() || "png";
-          const path = `${profile.id}/${uniqueSlug}-shot-${idx}-${Date.now()}.${ext}`;
-          const { error: sErr } = await supabase.storage.from("app-screenshots").upload(path, file);
-          if (sErr) return { ok: false, error: `Screenshot upload failed: ${sErr.message}` };
-          screenshotUrls.push(
-            supabase.storage.from("app-screenshots").getPublicUrl(path).data.publicUrl
-          );
-        }
+        const nowIso = new Date().toISOString();
+        const isAutoApprove = isAdminUser(user);
+        const docPayload = {
+          ownerId: user.uid,
+          developerName: profile.display_name.slice(0, 80),
+          slug: uniqueSlug,
+          name: payload.name.trim().slice(0, 60),
+          tagline: payload.tagline.trim().slice(0, 120),
+          description: payload.description.trim().slice(0, 5000),
+          category: payload.category,
+          tags: payload.tags.slice(0, 10),
+          iconUrl,
+          screenshots,
+          currentVersion: payload.current_version.trim().slice(0, 24),
+          packageName: (payload.package_name || "").trim().slice(0, 120),
+          minAndroid: payload.min_android,
+          apkUrl: payload.apkUrl.trim().slice(0, 2048),
+          apkSizeBytes: Math.max(0, Math.round(Number(payload.apkSizeBytes || 0))),
+          changelog: (payload.changelog.trim() || "Initial release.").slice(0, 2000),
+          status: isAutoApprove ? "approved" : "pending",
+          rejectionReason: "",
+          isFeatured: false,
+          accentColor: payload.accent_color,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          publishedAt: isAutoApprove ? nowIso : "",
+        };
 
-        let apkUrl: string | null = null;
-        let apkPath: string | null = null;
-        let apkSize = 0;
-        if (payload.apkFile) {
-          apkPath = `${profile.id}/${uniqueSlug}-v${slugify(payload.current_version)}-${Date.now()}.apk`;
-          const { error: aErr } = await supabase.storage
-            .from("app-apks")
-            .upload(apkPath, payload.apkFile, {
-              contentType: "application/vnd.android.package-archive",
-            });
-          if (aErr) return { ok: false, error: `APK upload failed: ${aErr.message}` };
-          apkUrl = supabase.storage.from("app-apks").getPublicUrl(apkPath).data.publicUrl;
-          apkSize = payload.apkFile.size;
-        }
+        const ref = await addDoc(collection(db, "apps"), docPayload);
 
-        const { data: inserted, error } = await supabase
-          .from("apps")
-          .insert({
-            owner_id: profile.id,
-            developer_name: profile.display_name,
-            slug: uniqueSlug,
-            name: payload.name.trim(),
-            tagline: payload.tagline.trim(),
-            description: payload.description.trim(),
-            category: payload.category,
-            tags: payload.tags,
-            icon_url: iconUrl,
-            screenshots: screenshotUrls,
-            current_version: payload.current_version.trim(),
-            package_name: payload.package_name?.trim() || null,
-            min_android: payload.min_android,
-            apk_url: apkUrl,
-            apk_storage_path: apkPath,
-            apk_size_bytes: apkSize,
-            external_apk_url: payload.external_apk_url?.trim() || null,
-            changelog: payload.changelog.trim() || "Initial release.",
-            accent_color: payload.accent_color,
-            status: "pending",
-          })
-          .select()
-          .single();
-
-        if (error) return { ok: false, error: error.message };
-
-        await supabase.from("app_versions").insert({
-          app_id: inserted.id,
-          version: payload.current_version.trim(),
-          changelog: payload.changelog.trim() || "Initial release.",
-          apk_url: apkUrl,
-          apk_storage_path: apkPath,
-          apk_size_bytes: apkSize,
-          external_apk_url: payload.external_apk_url?.trim() || null,
+        await addDoc(collection(db, "appVersions"), {
+          appId: ref.id,
+          ownerId: user.uid,
+          appStatus: docPayload.status,
+          version: docPayload.currentVersion,
+          changelog: docPayload.changelog,
+          apkUrl: docPayload.apkUrl,
+          apkSizeBytes: docPayload.apkSizeBytes,
+          createdAt: nowIso,
         });
 
         await refreshData();
         pushIsland({
-          title: "Submitted for Approval",
-          subtitle: payload.name,
+          title: isAutoApprove ? "App Published Live!" : "Submitted for Review",
+          subtitle: docPayload.name,
           tone: "mint",
           kind: "approval",
         });
-        return { ok: true, app: inserted as StoreApp };
+
+        const created: StoreApp = {
+          id: ref.id,
+          owner_id: user.uid,
+          developer_name: docPayload.developerName,
+          slug: docPayload.slug,
+          name: docPayload.name,
+          tagline: docPayload.tagline,
+          description: docPayload.description,
+          category: docPayload.category,
+          tags: docPayload.tags,
+          icon_url: docPayload.iconUrl || null,
+          screenshots: docPayload.screenshots,
+          current_version: docPayload.currentVersion,
+          package_name: docPayload.packageName || null,
+          min_android: docPayload.minAndroid,
+          apk_url: docPayload.apkUrl || null,
+          apk_size_bytes: docPayload.apkSizeBytes,
+          changelog: docPayload.changelog,
+          status: docPayload.status as StoreApp["status"],
+          is_featured: false,
+          downloads_count: 0,
+          rating_avg: 0,
+          rating_count: 0,
+          accent_color: docPayload.accentColor,
+          created_at: nowIso,
+          updated_at: nowIso,
+          published_at: docPayload.publishedAt || null,
+        };
+        return { ok: true, app: created };
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : "Upload failed" };
+        const msg = err instanceof Error ? err.message : "Submission failed.";
+        return { ok: false, error: msg };
       }
     },
-    [profile, allApps, notifications, isSupabaseLive, supabase, checkCooldown, persistDemo, pushIsland, refreshData]
+    [profile, allApps, checkCooldown, refreshData, pushIsland]
   );
 
   const updateApp = useCallback(
     async (appId: string, patch: Partial<StoreApp>) => {
-      if (!isSupabaseLive || !supabase) {
-        const nextApps = allApps.map((a) =>
-          a.id === appId ? { ...a, ...patch, updated_at: new Date().toISOString() } : a
-        );
-        setAllApps(nextApps);
-        persistDemo({ apps: nextApps });
-        pushIsland({ title: "App Updated", tone: "mint" });
+      try {
+        const target = allApps.find((a) => a.id === appId);
+        if (!target) return { ok: false, error: "App not found" };
+        await updateDoc(doc(getFirebaseDb(), "apps", appId), {
+          tagline: (patch.tagline ?? target.tagline).slice(0, 120),
+          changelog: (patch.changelog ?? target.changelog).slice(0, 2000),
+          updatedAt: new Date().toISOString(),
+        });
+        await refreshData();
+        pushIsland({ title: "Changes Saved", tone: "mint" });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Update failed." };
       }
-      const { error } = await supabase
-        .from("apps")
-        .update({
-          name: patch.name,
-          tagline: patch.tagline,
-          description: patch.description,
-          category: patch.category,
-          tags: patch.tags,
-          changelog: patch.changelog,
-          external_apk_url: patch.external_apk_url,
-          accent_color: patch.accent_color,
-        })
-        .eq("id", appId);
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({ title: "Changes Saved", tone: "mint" });
-      return { ok: true };
     },
-    [allApps, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [allApps, refreshData, pushIsland]
   );
 
   const deleteApp = useCallback(
     async (appId: string) => {
-      if (!isSupabaseLive || !supabase) {
-        const nextApps = allApps.filter((a) => a.id !== appId);
-        setAllApps(nextApps);
-        persistDemo({ apps: nextApps });
+      try {
+        await deleteDoc(doc(getFirebaseDb(), "apps", appId));
+        await refreshData();
         pushIsland({ title: "App Deleted", tone: "danger" });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Delete failed." };
       }
-      const { error } = await supabase.from("apps").delete().eq("id", appId);
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({ title: "App Removed", tone: "danger" });
-      return { ok: true };
     },
-    [allApps, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [refreshData, pushIsland]
   );
 
   const publishNewVersion = useCallback(
@@ -815,265 +829,201 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       appId: string,
       version: string,
       changelog: string,
-      apkFile?: File | null,
-      externalUrl?: string
+      apkUrl: string,
+      apkSizeBytes: number
     ) => {
+      const user = getFirebaseAuth().currentUser;
       const target = allApps.find((a) => a.id === appId);
-      if (!target || !profile) return { ok: false, error: "Unauthorized" };
-
-      if (!isSupabaseLive || !supabase) {
-        const newVer = {
-          id: `v-${Date.now()}`,
-          app_id: appId,
-          version: version.trim(),
-          changelog: changelog.trim(),
-          apk_size_bytes: apkFile?.size ?? target.apk_size_bytes,
-          external_apk_url: externalUrl?.trim() || null,
-          created_at: new Date().toISOString(),
-        };
-        const nextApps = allApps.map((a) =>
-          a.id === appId
-            ? {
-                ...a,
-                current_version: version.trim(),
-                changelog: changelog.trim(),
-                apk_size_bytes: newVer.apk_size_bytes,
-                external_apk_url: externalUrl?.trim() || a.external_apk_url,
-                updated_at: new Date().toISOString(),
-                versions: [newVer, ...(a.versions ?? [])],
-              }
-            : a
-        );
-        const nextNotifs: StoreNotification[] = [
-          {
-            id: `n-${Date.now()}`,
-            user_id: profile.id,
-            type: "new_version",
-            title: `${target.name} v${version.trim()}`,
-            message: changelog.trim() || "New version published.",
-            app_id: appId,
-            app_slug: target.slug,
-            is_read: false,
-            created_at: new Date().toISOString(),
-          },
-          ...notifications,
-        ];
-        setAllApps(nextApps);
-        setNotifications(nextNotifs);
-        persistDemo({ apps: nextApps, notifications: nextNotifs });
+      if (!user || !target) return { ok: false, error: "Unauthorized" };
+      const nowIso = new Date().toISOString();
+      const db = getFirebaseDb();
+      const nextStatus = isAdminUser(user) ? "approved" : "pending";
+      const safeSize = Math.max(0, Math.round(Number(apkSizeBytes || target.apk_size_bytes || 0)));
+      const safeApkUrl = (apkUrl || target.apk_url || "").trim().slice(0, 2048);
+      try {
+        await addDoc(collection(db, "appVersions"), {
+          appId,
+          ownerId: user.uid,
+          appStatus: nextStatus,
+          version: version.trim().slice(0, 24),
+          changelog: changelog.trim().slice(0, 2000),
+          apkUrl: safeApkUrl,
+          apkSizeBytes: safeSize,
+          createdAt: nowIso,
+        });
+        await updateDoc(doc(db, "apps", appId), {
+          currentVersion: version.trim().slice(0, 24),
+          changelog: changelog.trim().slice(0, 2000),
+          apkUrl: safeApkUrl,
+          apkSizeBytes: safeSize,
+          status: nextStatus,
+          updatedAt: nowIso,
+        });
+        await refreshData();
         pushIsland({
-          title: `Released v${version.trim()}`,
+          title:
+            nextStatus === "approved"
+              ? `Released v${version.trim()}`
+              : `v${version.trim()} Sent for Review`,
           subtitle: target.name,
           tone: "mint",
           kind: "version",
         });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Release failed." };
       }
-
-      let apkUrl = target.apk_url ?? null;
-      let apkPath = target.apk_storage_path ?? null;
-      let apkSize = target.apk_size_bytes;
-      if (apkFile) {
-        apkPath = `${profile.id}/${target.slug}-v${slugify(version)}-${Date.now()}.apk`;
-        const { error: uErr } = await supabase.storage.from("app-apks").upload(apkPath, apkFile, {
-          contentType: "application/vnd.android.package-archive",
-        });
-        if (uErr) return { ok: false, error: uErr.message };
-        apkUrl = supabase.storage.from("app-apks").getPublicUrl(apkPath).data.publicUrl;
-        apkSize = apkFile.size;
-      }
-
-      const { error: vErr } = await supabase.from("app_versions").insert({
-        app_id: appId,
-        version: version.trim(),
-        changelog: changelog.trim(),
-        apk_url: apkUrl,
-        apk_storage_path: apkPath,
-        apk_size_bytes: apkSize,
-        external_apk_url: externalUrl?.trim() || null,
-      });
-      if (vErr) return { ok: false, error: vErr.message };
-
-      await supabase
-        .from("apps")
-        .update({
-          current_version: version.trim(),
-          changelog: changelog.trim(),
-          apk_url: apkUrl,
-          apk_storage_path: apkPath,
-          apk_size_bytes: apkSize,
-          external_apk_url: externalUrl?.trim() || target.external_apk_url,
-        })
-        .eq("id", appId);
-
-      await refreshData();
-      pushIsland({
-        title: `Published v${version.trim()}`,
-        subtitle: target.name,
-        tone: "mint",
-        kind: "version",
-      });
-      return { ok: true };
     },
-    [allApps, profile, notifications, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [allApps, refreshData, pushIsland]
   );
 
   const approveApp = useCallback(
     async (appId: string) => {
       const target = allApps.find((a) => a.id === appId);
-      if (!isSupabaseLive || !supabase) {
-        const nextApps = allApps.map((a) =>
-          a.id === appId
-            ? { ...a, status: "approved" as const, rejection_reason: null, published_at: new Date().toISOString() }
-            : a
+      if (!target) return { ok: false, error: "Not found" };
+      const nowIso = new Date().toISOString();
+      const db = getFirebaseDb();
+      try {
+        await updateDoc(doc(db, "apps", appId), {
+          status: "approved",
+          rejectionReason: "",
+          publishedAt: nowIso,
+          updatedAt: nowIso,
+        });
+        const vSnap = await getDocs(
+          query(collection(db, "appVersions"), where("appId", "==", appId))
         );
-        const nextNotifs: StoreNotification[] = target
-          ? [
-              {
-                id: `n-${Date.now()}`,
-                user_id: profile?.id ?? "demo-user",
-                type: "app_approved",
-                title: "App Approved",
-                message: `${target.name} is now live in the Community App Store.`,
-                app_id: target.id,
-                app_slug: target.slug,
-                is_read: false,
-                created_at: new Date().toISOString(),
-              },
-              ...notifications,
-            ]
-          : notifications;
-        setAllApps(nextApps);
-        setNotifications(nextNotifs);
-        persistDemo({ apps: nextApps, notifications: nextNotifs });
-        pushIsland({ title: "Approved & Live", subtitle: target?.name, tone: "mint", kind: "approval" });
+        await Promise.all(
+          vSnap.docs.map((vd) => updateDoc(vd.ref, { appStatus: "approved" }))
+        );
+        await addDoc(collection(db, "notifications"), {
+          userId: target.owner_id,
+          type: "app_approved",
+          title: "App Approved",
+          message: `${target.name} is now live in AMITKODE Store.`,
+          appId: target.id,
+          appSlug: target.slug,
+          isRead: false,
+          createdAt: nowIso,
+        });
+        await refreshData();
+        pushIsland({ title: "Approved & Live", subtitle: target.name, tone: "mint", kind: "approval" });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Approve failed." };
       }
-      const { error } = await supabase
-        .from("apps")
-        .update({ status: "approved", rejection_reason: null })
-        .eq("id", appId);
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({ title: "App Approved", subtitle: target?.name, tone: "mint", kind: "approval" });
-      return { ok: true };
     },
-    [allApps, profile, notifications, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [allApps, refreshData, pushIsland]
   );
 
   const rejectApp = useCallback(
     async (appId: string, reason: string) => {
       const target = allApps.find((a) => a.id === appId);
-      if (!isSupabaseLive || !supabase) {
-        const nextApps = allApps.map((a) =>
-          a.id === appId ? { ...a, status: "rejected" as const, rejection_reason: reason.trim() } : a
+      if (!target) return { ok: false, error: "Not found" };
+      const nowIso = new Date().toISOString();
+      const db = getFirebaseDb();
+      try {
+        await updateDoc(doc(db, "apps", appId), {
+          status: "rejected",
+          rejectionReason: reason.trim().slice(0, 500),
+          updatedAt: nowIso,
+        });
+        const vSnap = await getDocs(
+          query(collection(db, "appVersions"), where("appId", "==", appId))
         );
-        setAllApps(nextApps);
-        persistDemo({ apps: nextApps });
-        pushIsland({ title: "App Rejected", subtitle: target?.name, tone: "danger" });
+        await Promise.all(
+          vSnap.docs.map((vd) => updateDoc(vd.ref, { appStatus: "rejected" }))
+        );
+        await addDoc(collection(db, "notifications"), {
+          userId: target.owner_id,
+          type: "app_rejected",
+          title: "Review Update Required",
+          message: `${target.name} was rejected: ${reason.trim().slice(0, 200)}`,
+          appId: target.id,
+          appSlug: target.slug,
+          isRead: false,
+          createdAt: nowIso,
+        });
+        await refreshData();
+        pushIsland({ title: "App Rejected", subtitle: target.name, tone: "danger" });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Reject failed." };
       }
-      const { error } = await supabase
-        .from("apps")
-        .update({ status: "rejected", rejection_reason: reason.trim() })
-        .eq("id", appId);
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({ title: "App Rejected", subtitle: target?.name, tone: "danger" });
-      return { ok: true };
     },
-    [allApps, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [allApps, refreshData, pushIsland]
   );
 
   const toggleFeatured = useCallback(
     async (appId: string) => {
       const target = allApps.find((a) => a.id === appId);
       if (!target) return { ok: false, error: "Not found" };
-      const nextVal = !target.is_featured;
-      if (!isSupabaseLive || !supabase) {
-        const nextApps = allApps.map((a) =>
-          a.id === appId ? { ...a, is_featured: nextVal } : a
-        );
-        setAllApps(nextApps);
-        persistDemo({ apps: nextApps });
+      try {
+        const nextVal = !target.is_featured;
+        await updateDoc(doc(getFirebaseDb(), "apps", appId), {
+          isFeatured: nextVal,
+          updatedAt: new Date().toISOString(),
+        });
+        await refreshData();
         pushIsland({
-          title: nextVal ? "Featured on Home" : "Removed from Featured",
+          title: nextVal ? "Featured on Home" : "Unfeatured",
           subtitle: target.name,
-          tone: nextVal ? "gold" : "neutral",
+          tone: "gold",
         });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Update failed." };
       }
-      const { error } = await supabase.from("apps").update({ is_featured: nextVal }).eq("id", appId);
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({
-        title: nextVal ? "Featured Updated" : "Unfeatured",
-        subtitle: target.name,
-        tone: "gold",
-      });
-      return { ok: true };
     },
-    [allApps, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [allApps, refreshData, pushIsland]
   );
 
-  const recordDownload = useCallback(
-    async (appId: string): Promise<number> => {
-      const current = allApps.find((a) => a.id === appId)?.downloads_count ?? 0;
-      if (!isSupabaseLive || !supabase) {
-        if (!checkCooldown(`dl_${appId}`, 5000)) return current;
-        const nextCount = current + 1;
-        const nextApps = allApps.map((a) =>
-          a.id === appId ? { ...a, downloads_count: nextCount } : a
-        );
-        setAllApps(nextApps);
-        persistDemo({ apps: nextApps });
-        return nextCount;
-      }
-      const fp = getClientFingerprint();
-      const { data, error } = await supabase.rpc("increment_download", {
-        p_app_id: appId,
-        p_client_hash: fp,
+  const recordDownload = useCallback(async (appId: string) => {
+    const user = getFirebaseAuth().currentUser;
+    if (!user) return;
+    const dlId = `${appId}_${user.uid}`;
+    try {
+      await setDoc(doc(getFirebaseDb(), "downloads", dlId), {
+        appId,
+        userId: user.uid,
+        createdAt: new Date().toISOString(),
       });
-      if (error) return current;
-      const count = Number(data ?? current + 1);
-      setAllApps((prev) => prev.map((a) => (a.id === appId ? { ...a, downloads_count: count } : a)));
-      return count;
-    },
-    [allApps, isSupabaseLive, supabase, checkCooldown, persistDemo]
-  );
+      await loadPublicCatalog();
+    } catch {
+      // already recorded or safe non-blocking
+    }
+  }, [loadPublicCatalog]);
 
   // ---------------- ENGAGEMENT ----------------
   const toggleBookmark = useCallback(
     async (appId: string) => {
+      const user = getFirebaseAuth().currentUser;
+      if (!user) {
+        pushIsland({ title: "Sign in to bookmark apps", tone: "gold" });
+        return;
+      }
+      const bmId = `${user.uid}_${appId}`;
       const exists = bookmarks.includes(appId);
-      const next = exists ? bookmarks.filter((id) => id !== appId) : [...bookmarks, appId];
-      if (!isSupabaseLive || !supabase) {
-        setBookmarks(next);
-        persistDemo({ bookmarks: next });
+      try {
+        if (exists) {
+          await deleteDoc(doc(getFirebaseDb(), "bookmarks", bmId));
+        } else {
+          await setDoc(doc(getFirebaseDb(), "bookmarks", bmId), {
+            userId: user.uid,
+            appId,
+            createdAt: new Date().toISOString(),
+          });
+        }
         pushIsland({
           title: exists ? "Removed Bookmark" : "Saved to Bookmarks",
           tone: exists ? "neutral" : "mint",
           durationMs: 2200,
         });
-        return;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `bookmarks/${bmId}`);
       }
-      if (!profile) {
-        pushIsland({ title: "Sign in to bookmark apps", tone: "gold" });
-        return;
-      }
-      setBookmarks(next);
-      if (exists) {
-        await supabase.from("bookmarks").delete().eq("user_id", profile.id).eq("app_id", appId);
-      } else {
-        await supabase.from("bookmarks").insert({ user_id: profile.id, app_id: appId });
-      }
-      pushIsland({
-        title: exists ? "Removed Bookmark" : "Saved to Bookmarks",
-        tone: exists ? "neutral" : "mint",
-        durationMs: 2200,
-      });
     },
-    [bookmarks, profile, isSupabaseLive, supabase, persistDemo, pushIsland]
+    [bookmarks, pushIsland]
   );
 
   const getAppReviews = useCallback(
@@ -1083,137 +1033,88 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const submitReview = useCallback(
     async (appId: string, rating: number, title: string, body: string) => {
-      if (!profile) return { ok: false, error: "Sign in to post a review." };
-      if (!checkCooldown(`rev_${appId}`, 1500)) {
-        return { ok: false, error: "Please wait before updating your review." };
-      }
-      if (!isSupabaseLive || !supabase) {
-        const newRev: Review = {
-          id: `rev-${Date.now()}`,
-          app_id: appId,
-          user_id: profile.id,
-          author_name: profile.display_name,
+      const user = getFirebaseAuth().currentUser;
+      if (!user || !profile) return { ok: false, error: "Sign in with Google to post a review." };
+      const revId = `${appId}_${user.uid}`;
+      const nowIso = new Date().toISOString();
+      try {
+        const ref = doc(getFirebaseDb(), "reviews", revId);
+        const existing = await getDoc(ref);
+        await setDoc(ref, {
+          appId,
+          userId: user.uid,
+          authorName: profile.display_name.slice(0, 80),
           rating: Math.max(1, Math.min(5, Math.round(rating))),
-          title: title.trim(),
-          body: body.trim(),
-          helpful_count: 0,
-          is_demo: true,
-          created_at: new Date().toISOString(),
-          reactions: emptyReactions(),
-          user_reactions: [],
-        };
-        const others = reviews.filter((r) => !(r.app_id === appId && r.user_id === profile.id));
-        const nextReviews = [newRev, ...others];
-        const appRevs = nextReviews.filter((r) => r.app_id === appId);
-        const avg = appRevs.reduce((acc, r) => acc + r.rating, 0) / Math.max(1, appRevs.length);
-        const nextApps = allApps.map((a) =>
-          a.id === appId
-            ? { ...a, rating_avg: Number(avg.toFixed(1)), rating_count: Math.max(a.rating_count, appRevs.length) }
-            : a
-        );
-        setReviews(nextReviews);
-        setAllApps(nextApps);
-        persistDemo({ reviews: nextReviews, apps: nextApps });
-        pushIsland({ title: "Review Posted", subtitle: `${newRev.rating}.0 stars`, tone: "gold" });
+          title: title.trim().slice(0, 120),
+          body: body.trim().slice(0, 2000),
+          createdAt: existing.exists() ? String(existing.data().createdAt || nowIso) : nowIso,
+          updatedAt: nowIso,
+        });
+        await loadPublicCatalog();
+        pushIsland({ title: "Review Saved", subtitle: `${rating}.0 stars`, tone: "gold" });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Could not save review." };
       }
-      const { error } = await supabase.from("reviews").upsert(
-        {
-          app_id: appId,
-          user_id: profile.id,
-          author_name: profile.display_name,
-          rating: Math.max(1, Math.min(5, Math.round(rating))),
-          title: title.trim(),
-          body: body.trim(),
-        },
-        { onConflict: "app_id,user_id" }
-      );
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({ title: "Review Saved", tone: "gold" });
-      return { ok: true };
     },
-    [profile, reviews, allApps, isSupabaseLive, supabase, checkCooldown, persistDemo, pushIsland, refreshData]
+    [profile, loadPublicCatalog, pushIsland]
   );
 
   const toggleReaction = useCallback(
-    async (reviewId: string, reaction: ReactionType) => {
-      if (!isSupabaseLive || !supabase) {
-        const nextReviews = reviews.map((r) => {
-          if (r.id !== reviewId) return r;
-          const counts = { ...(r.reactions ?? emptyReactions()) };
-          const mine = new Set(r.user_reactions ?? []);
-          if (mine.has(reaction)) {
-            mine.delete(reaction);
-            counts[reaction] = Math.max(0, (counts[reaction] ?? 0) - 1);
-          } else {
-            mine.add(reaction);
-            counts[reaction] = (counts[reaction] ?? 0) + 1;
-          }
-          return { ...r, reactions: counts, user_reactions: Array.from(mine) };
-        });
-        setReviews(nextReviews);
-        persistDemo({ reviews: nextReviews });
-        return;
-      }
-      if (!profile) {
+    async (reviewId: string, appId: string, reaction: ReactionType) => {
+      const user = getFirebaseAuth().currentUser;
+      if (!user) {
         pushIsland({ title: "Sign in to react", tone: "gold" });
         return;
       }
-      const target = reviews.find((r) => r.id === reviewId);
-      const hasIt = target?.user_reactions?.includes(reaction);
-      if (hasIt) {
-        await supabase
-          .from("review_reactions")
-          .delete()
-          .eq("review_id", reviewId)
-          .eq("user_id", profile.id)
-          .eq("reaction", reaction);
-      } else {
-        await supabase
-          .from("review_reactions")
-          .insert({ review_id: reviewId, user_id: profile.id, reaction });
+      const rxId = `${reviewId}_${user.uid}_${reaction}`;
+      const hasIt = reactionsRaw.some((x) => String(x.id) === rxId);
+      try {
+        if (hasIt) {
+          await deleteDoc(doc(getFirebaseDb(), "reviewReactions", rxId));
+        } else {
+          await setDoc(doc(getFirebaseDb(), "reviewReactions", rxId), {
+            reviewId,
+            appId,
+            userId: user.uid,
+            reaction,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        await loadPublicCatalog();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `reviewReactions/${rxId}`);
       }
-      await refreshData();
     },
-    [reviews, profile, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [reactionsRaw, loadPublicCatalog, pushIsland]
   );
 
   const toggleHelpful = useCallback(
-    async (reviewId: string) => {
-      if (!isSupabaseLive || !supabase) {
-        const nextReviews = reviews.map((r) => {
-          if (r.id !== reviewId) return r;
-          const voted = Boolean(r.user_helpful);
-          return {
-            ...r,
-            user_helpful: !voted,
-            helpful_count: Math.max(0, r.helpful_count + (voted ? -1 : 1)),
-          };
-        });
-        setReviews(nextReviews);
-        persistDemo({ reviews: nextReviews });
-        return;
-      }
-      if (!profile) {
+    async (reviewId: string, appId: string) => {
+      const user = getFirebaseAuth().currentUser;
+      if (!user) {
         pushIsland({ title: "Sign in to vote helpful", tone: "gold" });
         return;
       }
-      const target = reviews.find((r) => r.id === reviewId);
-      if (target?.user_helpful) {
-        await supabase
-          .from("review_helpful_votes")
-          .delete()
-          .eq("review_id", reviewId)
-          .eq("user_id", profile.id);
-      } else {
-        await supabase
-          .from("review_helpful_votes")
-          .insert({ review_id: reviewId, user_id: profile.id });
+      const hvId = `${reviewId}_${user.uid}`;
+      const hasIt = helpfulRaw.some((x) => String(x.id) === hvId);
+      try {
+        if (hasIt) {
+          await deleteDoc(doc(getFirebaseDb(), "reviewHelpful", hvId));
+        } else {
+          await setDoc(doc(getFirebaseDb(), "reviewHelpful", hvId), {
+            reviewId,
+            appId,
+            userId: user.uid,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        await loadPublicCatalog();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `reviewHelpful/${hvId}`);
       }
-      await refreshData();
     },
-    [reviews, profile, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [helpfulRaw, loadPublicCatalog, pushIsland]
   );
 
   const submitBugReport = useCallback(
@@ -1225,106 +1126,82 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       app_version: string;
       severity: BugSeverity;
     }) => {
-      if (!profile) return { ok: false, error: "Sign in to report a bug." };
-      if (!checkCooldown("bug_report", 2000)) {
-        return { ok: false, error: "Please wait a second before submitting another report." };
-      }
+      const user = getFirebaseAuth().currentUser;
       const target = allApps.find((a) => a.id === payload.app_id);
-      if (!isSupabaseLive || !supabase) {
-        const newBug: BugReport = {
-          id: `bug-${Date.now()}`,
-          app_id: payload.app_id,
-          app_name: target?.name,
-          app_slug: target?.slug,
-          reporter_id: profile.id,
-          reporter_name: profile.display_name,
-          title: payload.title.trim(),
-          description: payload.description.trim(),
-          device_info: payload.device_info.trim() || "Unknown Android Device",
-          app_version: payload.app_version || target?.current_version || "1.0.0",
+      if (!user || !profile || !target) {
+        return { ok: false, error: "Sign in with Google to submit a bug report." };
+      }
+      const nowIso = new Date().toISOString();
+      try {
+        await addDoc(collection(getFirebaseDb(), "bugReports"), {
+          appId: target.id,
+          appOwnerId: target.owner_id,
+          appName: target.name.slice(0, 60),
+          appSlug: target.slug.slice(0, 64),
+          reporterId: user.uid,
+          reporterName: profile.display_name.slice(0, 80),
+          title: payload.title.trim().slice(0, 140),
+          description: payload.description.trim().slice(0, 3000),
+          deviceInfo: (payload.device_info.trim() || "Unknown Android Device").slice(0, 120),
+          appVersion: (payload.app_version || target.current_version).slice(0, 24),
           severity: payload.severity,
           status: "open",
-          is_demo: true,
-          created_at: new Date().toISOString(),
-        };
-        const nextBugs = [newBug, ...bugs];
-        setBugs(nextBugs);
-        persistDemo({ bugs: nextBugs });
-        pushIsland({ title: "Bug Report Sent", subtitle: target?.name, tone: "sky" });
+          developerNote: "",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        pushIsland({ title: "Bug Report Sent", subtitle: target.name, tone: "sky" });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Failed to submit bug." };
       }
-      const { error } = await supabase.from("bug_reports").insert({
-        ...payload,
-        reporter_id: profile.id,
-        reporter_name: profile.display_name,
-      });
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({ title: "Bug Report Submitted", subtitle: target?.name, tone: "sky" });
-      return { ok: true };
     },
-    [profile, allApps, bugs, isSupabaseLive, supabase, checkCooldown, persistDemo, pushIsland, refreshData]
+    [allApps, profile, pushIsland]
   );
 
   const updateBugStatus = useCallback(
     async (bugId: string, status: BugStatus, note?: string) => {
-      if (!isSupabaseLive || !supabase) {
-        const nextBugs = bugs.map((b) =>
-          b.id === bugId ? { ...b, status, developer_note: note ?? b.developer_note } : b
-        );
-        setBugs(nextBugs);
-        persistDemo({ bugs: nextBugs });
+      try {
+        await updateDoc(doc(getFirebaseDb(), "bugReports", bugId), {
+          status,
+          developerNote: (note || "").slice(0, 500),
+          updatedAt: new Date().toISOString(),
+        });
         pushIsland({
-          title: status === "fixed" ? "Marked as Fixed" : "Reopened Bug",
+          title: status === "fixed" ? "Bug Marked Fixed" : "Bug Reopened",
           tone: status === "fixed" ? "mint" : "gold",
         });
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "Update failed." };
       }
-      const { error } = await supabase
-        .from("bug_reports")
-        .update({ status, developer_note: note })
-        .eq("id", bugId);
-      if (error) return { ok: false, error: error.message };
-      await refreshData();
-      pushIsland({
-        title: status === "fixed" ? "Bug Marked Fixed" : "Bug Reopened",
-        tone: status === "fixed" ? "mint" : "gold",
-      });
-      return { ok: true };
     },
-    [bugs, isSupabaseLive, supabase, persistDemo, pushIsland, refreshData]
+    [pushIsland]
   );
 
-  const markNotificationRead = useCallback(
-    async (id: string) => {
-      const next = notifications.map((n) => (n.id === id ? { ...n, is_read: true } : n));
-      setNotifications(next);
-      if (!isSupabaseLive || !supabase) {
-        persistDemo({ notifications: next });
-        return;
-      }
-      await supabase.from("notifications").update({ is_read: true }).eq("id", id);
-    },
-    [notifications, isSupabaseLive, supabase, persistDemo]
-  );
+  const markNotificationRead = useCallback(async (id: string) => {
+    try {
+      await updateDoc(doc(getFirebaseDb(), "notifications", id), { isRead: true });
+    } catch {
+      // non-fatal
+    }
+  }, []);
 
   const markAllNotificationsRead = useCallback(async () => {
-    const next = notifications.map((n) => ({ ...n, is_read: true }));
-    setNotifications(next);
-    if (!isSupabaseLive || !supabase) {
-      persistDemo({ notifications: next });
-      return;
-    }
-    if (profile) {
-      await supabase.from("notifications").update({ is_read: true }).eq("user_id", profile.id);
-    }
+    const unread = notifications.filter((n) => !n.is_read);
+    await Promise.all(
+      unread.map((n) =>
+        updateDoc(doc(getFirebaseDb(), "notifications", n.id), { isRead: true }).catch(() => {})
+      )
+    );
     pushIsland({ title: "All Caught Up", tone: "mint", durationMs: 2200 });
-  }, [notifications, profile, isSupabaseLive, supabase, persistDemo, pushIsland]);
+  }, [notifications, pushIsland]);
 
   const value: StoreContextValue = {
-    isSupabaseLive,
     loading,
+    firebaseUser,
     profile,
+    authError,
     apps,
     allApps,
     bookmarks,
@@ -1336,12 +1213,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     pushIsland,
     updateIsland,
     dismissIsland,
-    sendEmailOtp,
-    verifyEmailOtp,
     signInWithGoogle,
     signOut,
     updateProfile,
-    toggleDemoAdminRole,
     getAppBySlug,
     submitApp,
     updateApp,
@@ -1364,6 +1238,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
+}
+
+function mapBug(id: string, x: Record<string, unknown>): BugReport {
+  return {
+    id,
+    app_id: String(x.appId || ""),
+    app_owner_id: String(x.appOwnerId || ""),
+    app_name: String(x.appName || "App"),
+    app_slug: String(x.appSlug || ""),
+    reporter_id: String(x.reporterId || ""),
+    reporter_name: String(x.reporterName || "Reporter"),
+    title: String(x.title || ""),
+    description: String(x.description || ""),
+    device_info: String(x.deviceInfo || ""),
+    app_version: String(x.appVersion || ""),
+    severity: (x.severity as BugSeverity) || "medium",
+    status: (x.status as BugStatus) || "open",
+    developer_note: x.developerNote ? String(x.developerNote) : null,
+    created_at: String(x.createdAt || new Date().toISOString()),
+    updated_at: String(x.updatedAt || new Date().toISOString()),
+  };
 }
 
 export function useStore(): StoreContextValue {

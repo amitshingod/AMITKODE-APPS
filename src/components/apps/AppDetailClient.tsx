@@ -25,13 +25,7 @@ import { ReactionDock } from "@/components/interactions/ReactionDock";
 import { SplitConfirm } from "@/components/interactions/SplitConfirm";
 import { EmptyState } from "@/components/ui/EmptyState";
 import type { BugSeverity, ReactionType } from "@/lib/types";
-import {
-  buildDemoManifestBlob,
-  cn,
-  formatBytes,
-  formatNumber,
-  timeAgo,
-} from "@/lib/utils";
+import { cn, formatBytes, formatNumber, timeAgo } from "@/lib/utils";
 
 export function AppDetailClient({ slug }: { slug: string }) {
   const {
@@ -93,7 +87,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
         });
         return;
       } catch {
-        // user cancelled or unsupported
+        // cancelled
       }
     }
     try {
@@ -106,7 +100,9 @@ export function AppDetailClient({ slug }: { slug: string }) {
 
   const handleStartDownload = async (
     onProgress: (pct: number, speedMbps: number) => void
-  ): Promise<{ mode: "streamed" | "external" | "demo"; savedLabel?: string }> => {
+  ): Promise<{ mode: "streamed" | "external" | "missing"; savedLabel?: string }> => {
+    if (!app.apk_url) return { mode: "missing" };
+
     const islandId = pushIsland({
       title: `Downloading ${app.name}`,
       subtitle: `v${app.current_version}`,
@@ -118,103 +114,67 @@ export function AppDetailClient({ slug }: { slug: string }) {
 
     await recordDownload(app.id);
 
-    // 1. Direct APK URL from Supabase Storage -> real ReadableStream byte progress!
-    if (app.apk_url && !app.is_demo) {
-      try {
-        const start = performance.now();
-        const res = await fetch(app.apk_url);
-        if (!res.ok || !res.body) throw new Error("Stream unavailable");
+    try {
+      const start = performance.now();
+      const res = await fetch(app.apk_url);
+      if (!res.ok || !res.body) throw new Error("CORS or stream unavailable");
 
-        const total = Number(res.headers.get("content-length") || app.apk_size_bytes || 0);
-        const reader = res.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let loaded = 0;
+      const total = Number(res.headers.get("content-length") || app.apk_size_bytes || 0);
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let loaded = 0;
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            chunks.push(value);
-            loaded += value.length;
-            const elapsedSec = Math.max(0.1, (performance.now() - start) / 1000);
-            const speed = loaded / (1024 * 1024) / elapsedSec;
-            const pct = total > 0 ? Math.min(99, (loaded / total) * 100) : 50;
-            onProgress(pct, speed);
-            updateIsland(islandId, {
-              progress: pct,
-              subtitle: `${speed.toFixed(1)} MB/s · ${formatBytes(loaded)}`,
-            });
-          }
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          loaded += value.length;
+          const elapsedSec = Math.max(0.1, (performance.now() - start) / 1000);
+          const speed = loaded / (1024 * 1024) / elapsedSec;
+          const pct = total > 0 ? Math.min(99, (loaded / total) * 100) : 50;
+          onProgress(pct, speed);
+          updateIsland(islandId, {
+            progress: pct,
+            subtitle: `${speed.toFixed(1)} MB/s · ${formatBytes(loaded)}`,
+          });
         }
-
-        const blob = new Blob(chunks as BlobPart[], { type: "application/vnd.android.package-archive" });
-        const href = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = href;
-        a.download = `${app.slug}-v${app.current_version}.apk`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(href), 5000);
-
-        onProgress(100, 0);
-        updateIsland(islandId, {
-          title: `Saved ${app.name}`,
-          subtitle: formatBytes(loaded),
-          progress: 100,
-          durationMs: 3200,
-        });
-        return { mode: "streamed", savedLabel: `Saved, ${formatBytes(loaded)}` };
-      } catch {
-        // CORS or stream unavailable -> honest direct link fallback
-        window.open(app.apk_url, "_blank", "noopener,noreferrer");
-        updateIsland(islandId, {
-          title: `Opened ${app.name} APK`,
-          subtitle: "Direct browser download",
-          progress: undefined,
-          durationMs: 3000,
-        });
-        return { mode: "external" };
       }
-    }
 
-    // 2. External HTTPS APK URL (e.g. GitHub Releases for >50MB APKs)
-    if (app.external_apk_url) {
-      window.open(app.external_apk_url, "_blank", "noopener,noreferrer");
+      const blob = new Blob(chunks as BlobPart[], { type: "application/vnd.android.package-archive" });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = `${app.slug}-v${app.current_version}.apk`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 5000);
+
+      onProgress(100, 0);
       updateIsland(islandId, {
-        title: "Opened External Release",
-        subtitle: app.name,
+        title: `Saved ${app.name}`,
+        subtitle: formatBytes(loaded),
+        progress: 100,
+        durationMs: 3200,
+      });
+      return { mode: "streamed", savedLabel: `Saved, ${formatBytes(loaded)}` };
+    } catch {
+      window.open(app.apk_url, "_blank", "noopener,noreferrer");
+      updateIsland(islandId, {
+        title: `Opened ${app.name} APK`,
+        subtitle: "Direct browser download",
         progress: undefined,
         durationMs: 3000,
       });
       return { mode: "external" };
     }
-
-    // 3. Honest Demo Manifest file download (no fake APK binaries, no fake network speeds)
-    const blob = buildDemoManifestBlob(app);
-    onProgress(100, 0);
-    const href = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = href;
-    a.download = `${app.slug}-v${app.current_version}-DEMO-INFO.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(href), 4000);
-
-    updateIsland(islandId, {
-      title: `${app.name} Demo Info Saved`,
-      subtitle: "Text manifest (no demo APK)",
-      progress: 100,
-      durationMs: 3200,
-    });
-    return { mode: "demo", savedLabel: "Demo Info Saved" };
   };
 
   const handleReviewSubmit = async () => {
     setReviewErr(null);
     if (!profile) {
-      setReviewErr("Please sign in first to submit a review.");
+      setReviewErr("Please sign in with Google first to submit a review.");
       throw new Error("auth");
     }
     if (reviewBody.trim().length < 3) {
@@ -233,7 +193,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
   const handleBugSubmit = async () => {
     setBugErr(null);
     if (!profile) {
-      setBugErr("Please sign in first to report a bug.");
+      setBugErr("Please sign in with Google first to report a bug.");
       throw new Error("auth");
     }
     if (bugTitle.trim().length < 4 || bugDesc.trim().length < 10) {
@@ -260,7 +220,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
 
   return (
     <div className="space-y-8 pb-10">
-      {/* Back link */}
       <Link
         href="/discover"
         className="inline-flex items-center gap-1.5 text-sm text-white/55 hover:text-white transition-colors"
@@ -269,7 +228,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
         <span>Back to Discover</span>
       </Link>
 
-      {/* Hero Header Card */}
       <section className="glass-card relative overflow-hidden rounded-[32px] p-6 sm:p-8">
         <div
           className="pointer-events-none absolute -right-20 -top-20 h-64 w-64 rounded-full opacity-20 blur-[85px]"
@@ -278,15 +236,12 @@ export function AppDetailClient({ slug }: { slug: string }) {
 
         <div className="relative z-10 flex flex-col gap-6 md:flex-row md:items-start md:justify-between">
           <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
-            <div className="h-24 w-24 shrink-0 overflow-hidden rounded-[26px] border border-white/15 bg-black shadow-2xl">
+            <div className="h-24 w-24 shrink-0 overflow-hidden rounded-[26px] border border-white/15 bg-black shadow-2xl flex items-center justify-center">
               {app.icon_url ? (
                 <img src={app.icon_url} alt={app.name} className="h-full w-full object-cover" />
               ) : (
-                <div
-                  className="flex h-full w-full items-center justify-center text-3xl font-semibold"
-                  style={{ color: app.accent_color }}
-                >
-                  {app.name.charAt(0)}
+                <div className="text-3xl font-semibold" style={{ color: app.accent_color }}>
+                  {app.name.charAt(0).toUpperCase()}
                 </div>
               )}
             </div>
@@ -296,11 +251,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
                 <h1 className="text-3xl font-semibold tracking-tight text-white">
                   {app.name}
                 </h1>
-                {app.is_demo && (
-                  <span className="rounded-full border border-gold/30 bg-gold/10 px-2.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-gold">
-                    Demo Listing
-                  </span>
-                )}
                 {app.status !== "approved" && (
                   <span className="rounded-full border border-danger/30 bg-danger/10 px-2.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-[#FFA6B3]">
                     {app.status}
@@ -323,7 +273,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
             </div>
           </div>
 
-          {/* Utility buttons */}
           <div className="flex flex-wrap items-center gap-2.5">
             <MagneticSave saved={isSaved} onToggle={() => toggleBookmark(app.id)} />
             <button
@@ -338,12 +287,10 @@ export function AppDetailClient({ slug }: { slug: string }) {
           </div>
         </div>
 
-        {/* Download CTA + Metrics Grid */}
         <div className="relative z-10 mt-7 flex flex-col gap-6 border-t border-white/[0.08] pt-6 lg:flex-row lg:items-center lg:justify-between">
           <LiveDownload
+            apkUrl={app.apk_url}
             sizeBytes={app.apk_size_bytes}
-            isDemo={app.is_demo && !app.apk_url && !app.external_apk_url}
-            externalUrl={app.external_apk_url}
             onStartDownload={handleStartDownload}
           />
 
@@ -371,7 +318,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
             </div>
             <div>
               <div className="text-lg font-semibold tabular-nums text-white">
-                {app.apk_size_bytes > 0 ? formatBytes(app.apk_size_bytes) : "Link"}
+                {app.apk_size_bytes > 0 ? formatBytes(app.apk_size_bytes) : "APK"}
               </div>
               <div className="text-[11px] text-white/45">Package Size</div>
             </div>
@@ -379,7 +326,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
         </div>
       </section>
 
-      {/* Screenshots Carousel */}
       {shots.length > 0 && (
         <section className="space-y-4">
           <div className="flex items-center justify-between">
@@ -405,7 +351,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
               </div>
             )}
           </div>
-
           <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar">
             {shots.map((src, i) => (
               <button
@@ -433,7 +378,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
         </section>
       )}
 
-      {/* Lightbox */}
       {lightboxOpen && shots[shotIdx] && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-6 backdrop-blur-xl"
@@ -456,10 +400,8 @@ export function AppDetailClient({ slug }: { slug: string }) {
         </div>
       )}
 
-      {/* About + Version History + Bug Report */}
       <div className="grid gap-6 lg:grid-cols-12">
         <div className="space-y-6 lg:col-span-8">
-          {/* About */}
           <section className="glass-card rounded-3xl p-6 space-y-4">
             <h2 className="text-lg font-semibold text-white">About this app</h2>
             <p className="whitespace-pre-line text-sm leading-relaxed text-white/70">
@@ -479,14 +421,12 @@ export function AppDetailClient({ slug }: { slug: string }) {
             )}
           </section>
 
-          {/* Reviews & Ratings */}
           <section className="glass-card rounded-3xl p-6 space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-lg font-semibold text-white">Ratings & Reviews</h2>
+              <h2 className="text-lg font-semibold text-white">Ratings &amp; Reviews</h2>
               <span className="text-xs text-white/45">{reviews.length} written</span>
             </div>
 
-            {/* Write a review */}
             <div className="rounded-2xl border border-white/10 bg-white/[0.025] p-5 space-y-4">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="text-sm font-medium text-white/85">Rate {app.name}</div>
@@ -511,7 +451,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 {!profile ? (
                   <Link href="/login" className="text-xs font-medium text-mint hover:underline">
-                    Sign in with OTP to post your review →
+                    Sign in with Google to post your review →
                   </Link>
                 ) : (
                   <span className="text-xs text-white/45">
@@ -528,21 +468,14 @@ export function AppDetailClient({ slug }: { slug: string }) {
               </div>
             </div>
 
-            {/* Reviews list */}
             <div className="space-y-4">
               {reviews.length === 0 ? (
                 <p className="py-6 text-center text-sm text-white/45">
-                  No written reviews yet. Be the first tester to leave feedback!
+                  No written reviews yet. Be the first tester to leave real feedback!
                 </p>
               ) : (
                 reviews.map((rev) => {
-                  const rxCounts: Record<ReactionType, number> = rev.reactions ?? {
-                    love: 0,
-                    fire: 0,
-                    star: 0,
-                    like: 0,
-                    sparkles: 0,
-                  };
+                  const rxCounts: Record<ReactionType, number> = rev.reactions;
                   return (
                     <article
                       key={rev.id}
@@ -572,7 +505,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
                         </div>
                         <button
                           type="button"
-                          onClick={() => toggleHelpful(rev.id)}
+                          onClick={() => toggleHelpful(rev.id, app.id)}
                           className={cn(
                             "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] transition-colors",
                             rev.user_helpful
@@ -593,7 +526,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
                       <ReactionDock
                         counts={rxCounts}
                         activeReactions={rev.user_reactions}
-                        onReact={(rx) => toggleReaction(rev.id, rx)}
+                        onReact={(rx) => toggleReaction(rev.id, app.id, rx)}
                         compact
                       />
                     </article>
@@ -604,9 +537,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
           </section>
         </div>
 
-        {/* Sidebar */}
         <div className="space-y-6 lg:col-span-4">
-          {/* Developer card */}
           <section className="glass-card rounded-3xl p-5 space-y-3">
             <h2 className="text-xs font-semibold uppercase tracking-[0.12em] text-white/40">
               Developer
@@ -630,7 +561,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
             )}
           </section>
 
-          {/* Changelog & Version History */}
           <section className="glass-card rounded-3xl p-5 space-y-4">
             <div className="flex items-center gap-2">
               <History className="h-4 w-4 text-mint" />
@@ -644,6 +574,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
                     {
                       id: "curr",
                       app_id: app.id,
+                      owner_id: app.owner_id,
                       version: app.current_version,
                       changelog: app.changelog,
                       apk_size_bytes: app.apk_size_bytes,
@@ -651,10 +582,7 @@ export function AppDetailClient({ slug }: { slug: string }) {
                     },
                   ]
               ).map((ver, i) => (
-                <div
-                  key={ver.id}
-                  className="relative border-l border-white/10 pl-4 pb-1"
-                >
+                <div key={ver.id} className="relative border-l border-white/10 pl-4 pb-1">
                   <span
                     className={cn(
                       "absolute -left-[4.5px] top-1.5 h-2 w-2 rounded-full",
@@ -675,7 +603,6 @@ export function AppDetailClient({ slug }: { slug: string }) {
             </div>
           </section>
 
-          {/* Report a Bug */}
           <section className="glass-card rounded-3xl p-5 space-y-3">
             <div className="flex items-center gap-2">
               <Bug className="h-4 w-4 text-[#FF9AAB]" />

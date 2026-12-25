@@ -1,6 +1,4 @@
 import type { Metadata } from "next";
-import { getSupabaseServerClient } from "@/lib/supabase/server";
-import { DEMO_APPS } from "@/lib/seed-data";
 import { SITE_NAME } from "@/lib/constants";
 import { AppDetailClient } from "@/components/apps/AppDetailClient";
 
@@ -10,45 +8,23 @@ interface PageProps {
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { slug } = await params;
-
-  const supabase = await getSupabaseServerClient();
-  let title = slug;
-  let description = `Download and review ${slug} on ${SITE_NAME}.`;
-  let image: string | undefined;
-
-  if (supabase) {
-    const { data } = await supabase
-      .from("apps")
-      .select("name, tagline, icon_url")
-      .eq("slug", slug)
-      .eq("status", "approved")
-      .maybeSingle();
-    if (data) {
-      title = data.name;
-      description = data.tagline || description;
-      if (data.icon_url && data.icon_url.startsWith("http")) image = data.icon_url;
-    }
-  } else {
-    const demo = DEMO_APPS.find((a) => a.slug === slug);
-    if (demo) {
-      title = demo.name;
-      description = demo.tagline;
-    }
-  }
+  const pretty = slug
+    .split("-")
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
 
   return {
-    title,
-    description,
+    title: pretty,
+    description: `Download, rate, review, and report bugs for ${pretty} on ${SITE_NAME}.`,
     openGraph: {
-      title: `${title} · ${SITE_NAME}`,
-      description,
+      title: `${pretty} · ${SITE_NAME}`,
+      description: `Download, rate, review, and report bugs for ${pretty} on ${SITE_NAME}.`,
       type: "website",
-      ...(image ? { images: [{ url: image, width: 512, height: 512, alt: title }] } : {}),
     },
     twitter: {
       card: "summary_large_image",
-      title: `${title} · ${SITE_NAME}`,
-      description,
+      title: `${pretty} · ${SITE_NAME}`,
+      description: `Download, rate, review, and report bugs for ${pretty} on ${SITE_NAME}.`,
     },
   };
 }

@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils";
 
 export function TopHeader() {
   const pathname = usePathname();
-  const { profile, unreadCount, isSupabaseLive } = useStore();
+  const { profile, unreadCount } = useStore();
 
   const navLinks = [
     { href: "/", label: "Home" },
@@ -42,13 +42,10 @@ export function TopHeader() {
               AMITKODE <span className="text-mint">Store</span>
             </div>
             <div className="mt-0.5 flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-white/40">
-              <span>Community Apps</span>
+              <span>Live Store</span>
               <span
-                className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  isSupabaseLive ? "bg-mint" : "bg-gold"
-                )}
-                title={isSupabaseLive ? "Live · Supabase" : "Demo Preview Mode"}
+                className="h-1.5 w-1.5 rounded-full bg-mint"
+                title="Live · Firebase Auth & Firestore"
               />
             </div>
           </div>

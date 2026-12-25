@@ -113,11 +113,6 @@ export function AppCard({ app, layout = "grid", showStatus = false }: AppCardPro
               {app.status}
             </span>
           )}
-          {app.is_demo && (
-            <span className="rounded-full border border-white/12 bg-white/[0.05] px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-white/45">
-              Demo
-            </span>
-          )}
           <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10.5px] tabular-nums text-white/60">
             v{app.current_version}
           </span>

@@ -7,20 +7,18 @@ import { cn, formatBytes } from "@/lib/utils";
 export type DownloadState = "idle" | "confirming" | "downloading" | "done" | "external";
 
 interface LiveDownloadProps {
+  apkUrl?: string | null;
   sizeBytes: number;
-  isDemo?: boolean;
-  externalUrl?: string | null;
   onStartDownload: (onProgress: (pct: number, speedMbps: number) => void) => Promise<{
-    mode: "streamed" | "external" | "demo";
+    mode: "streamed" | "external" | "missing";
     savedLabel?: string;
   }>;
   className?: string;
 }
 
 export function LiveDownload({
+  apkUrl,
   sizeBytes,
-  isDemo,
-  externalUrl,
   onStartDownload,
   className,
 }: LiveDownloadProps) {
@@ -37,22 +35,23 @@ export function LiveDownload({
     setState("downloading");
     setProgress(0);
     setSpeedMbps(0);
-    setIndeterminate(Boolean(externalUrl && !isDemo));
+    setIndeterminate(true);
     try {
       const result = await onStartDownload((pct, speed) => {
         setIndeterminate(false);
         setProgress(pct);
         setSpeedMbps(speed);
       });
+      if (result.mode === "missing") {
+        setState("idle");
+        return;
+      }
       if (result.mode === "external") {
         setState("external");
         setTimeout(() => setState("idle"), 2800);
         return;
       }
-      setSavedLabel(
-        result.savedLabel ??
-          (isDemo ? "Info Saved" : `Saved, ${formatBytes(sizeBytes)}`)
-      );
+      setSavedLabel(result.savedLabel ?? `Saved, ${formatBytes(sizeBytes)}`);
       setProgress(100);
       setState("done");
       setTimeout(() => {
@@ -65,24 +64,26 @@ export function LiveDownload({
     }
   };
 
+  if (!apkUrl) {
+    return (
+      <div className={cn("inline-flex h-[50px] items-center rounded-full border border-white/12 bg-white/[0.04] px-5 text-xs text-white/50", className)}>
+        No APK download URL attached yet
+      </div>
+    );
+  }
+
   return (
     <div className={cn("flex flex-col items-start gap-2.5", className)}>
       <div className="relative flex h-[60px] items-center">
-        {/* Idle / Split Confirm / Downloading / Saved morphing pill */}
         {state === "idle" && (
           <button
             type="button"
             onClick={() => setState("confirming")}
             className="btn-mint h-[54px] min-w-[200px] px-6 text-[15px] font-semibold"
           >
-            {externalUrl && !isDemo ? (
-              <ExternalLink className="h-4.5 w-4.5" />
-            ) : (
-              <Download className="h-4.5 w-4.5" />
-            )}
+            <Download className="h-4 w-4" />
             <span>
-              {isDemo ? "Get Demo Info" : "Download APK"}
-              {sizeBytes > 0 ? ` · ${formatBytes(sizeBytes)}` : ""}
+              Download APK{sizeBytes > 0 ? ` · ${formatBytes(sizeBytes)}` : ""}
             </span>
           </button>
         )}
@@ -101,7 +102,7 @@ export function LiveDownload({
               onClick={triggerDownload}
               className="h-[54px] rounded-full border border-mint/55 bg-mint/18 px-6 text-sm font-semibold text-[#9BF8D4] shadow-[0_0_24px_-6px_rgba(46,229,157,0.5)] transition-all hover:bg-mint/28 active:scale-95"
             >
-              {isDemo ? "Confirm Preview" : "Confirm Install"}
+              Confirm Download
             </button>
           </div>
         )}
@@ -145,7 +146,7 @@ export function LiveDownload({
               </span>
               <span className="text-xs tabular-nums text-mint/90">
                 {indeterminate
-                  ? "External release link"
+                  ? "Direct APK host"
                   : speedMbps > 0
                   ? `${speedMbps.toFixed(1)} MB/s`
                   : "Connecting..."}
@@ -156,19 +157,11 @@ export function LiveDownload({
 
         {(state === "done" || state === "external") && (
           <div className="flex h-[54px] items-center gap-2.5 rounded-full border border-mint/55 bg-mint/14 px-6 text-[15px] font-semibold text-mint shadow-[0_0_28px_-8px_rgba(46,229,157,0.55)] backdrop-blur-2xl animate-fade-up">
-            <Check className="h-5 w-5" />
-            <span>
-              {state === "external" ? "Opened Release Host" : savedLabel}
-            </span>
+            {state === "external" ? <ExternalLink className="h-4 w-4" /> : <Check className="h-5 w-5" />}
+            <span>{state === "external" ? "Download Opened" : savedLabel}</span>
           </div>
         )}
       </div>
-
-      {isDemo && (
-        <p className="text-[11px] text-white/40">
-          Demo listing — downloads a transparent text manifest instead of an executable APK.
-        </p>
-      )}
     </div>
   );
 }

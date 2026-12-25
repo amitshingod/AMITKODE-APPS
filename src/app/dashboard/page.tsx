@@ -18,7 +18,7 @@ import { useStore } from "@/components/providers/StoreProvider";
 import { SplitConfirm } from "@/components/interactions/SplitConfirm";
 import { EmptyState } from "@/components/ui/EmptyState";
 import type { StoreApp } from "@/lib/types";
-import { cn, formatNumber, timeAgo, validateApkFile } from "@/lib/utils";
+import { cn, formatNumber, isValidHttpsUrl, timeAgo } from "@/lib/utils";
 
 export default function DashboardPage() {
   const {
@@ -39,19 +39,15 @@ export default function DashboardPage() {
   const [releaseApp, setReleaseApp] = useState<StoreApp | null>(null);
   const [newVer, setNewVer] = useState("");
   const [newNotes, setNewNotes] = useState("");
-  const [newApk, setNewApk] = useState<File | null>(null);
+  const [newApkUrl, setNewApkUrl] = useState("");
+  const [newSizeMb, setNewSizeMb] = useState("");
   const [verErr, setVerErr] = useState<string | null>(null);
 
   const [tab, setTab] = useState<"apps" | "bugs" | "reviews">("apps");
 
   const myApps = useMemo(() => {
     if (!profile) return [];
-    const owned = allApps.filter((a) => a.owner_id === profile.id);
-    // In demo preview, also show AMITKODE Labs samples if the local dev hasn't published yet
-    if (owned.length === 0 && profile.id.startsWith("demo-")) {
-      return allApps.filter((a) => a.is_demo).slice(0, 3);
-    }
-    return owned;
+    return allApps.filter((a) => a.owner_id === profile.id);
   }, [allApps, profile]);
 
   const myAppIds = useMemo(() => new Set(myApps.map((a) => a.id)), [myApps]);
@@ -74,8 +70,8 @@ export default function DashboardPage() {
       <div className="mx-auto max-w-xl py-10">
         <EmptyState
           title="Developer Dashboard"
-          description="Sign in to track downloads, publish updates, read reviews, and triage bug reports."
-          actionLabel="Sign in with OTP"
+          description="Sign in with Google to track downloads, publish updates, read reviews, and resolve bug reports."
+          actionLabel="Sign in with Google"
           actionHref="/login"
         />
       </div>
@@ -93,7 +89,7 @@ export default function DashboardPage() {
             Welcome, {profile.display_name}
           </h1>
           <p className="mt-1 text-sm text-white/50">
-            Manage releases, respond to feedback, and resolve bug reports.
+            Manage real Firestore releases, reviews, and bug reports.
           </p>
         </div>
         <Link href="/publish" className="btn-mint h-11 shrink-0">
@@ -102,7 +98,6 @@ export default function DashboardPage() {
         </Link>
       </div>
 
-      {/* KPIs */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div className="glass-card rounded-3xl p-5">
           <Package className="h-5 w-5 text-sky" />
@@ -114,7 +109,7 @@ export default function DashboardPage() {
           <div className="mt-3 text-2xl font-semibold tabular-nums text-white">
             {formatNumber(totalDownloads)}
           </div>
-          <div className="text-xs text-white/45">Total Downloads</div>
+          <div className="text-xs text-white/45">Verified Downloads</div>
         </div>
         <div className="glass-card rounded-3xl p-5">
           <Star className="h-5 w-5 text-gold" />
@@ -130,7 +125,6 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* Sub-navigation */}
       <div className="flex flex-wrap gap-2">
         {[
           { id: "apps" as const, label: `My Apps (${myApps.length})` },
@@ -158,7 +152,7 @@ export default function DashboardPage() {
           {myApps.length === 0 ? (
             <EmptyState
               title="No apps published yet"
-              description="Upload your first Android APK and submit it for community approval."
+              description="Submit your first real Android app to see it here."
               actionLabel="Publish App"
               actionHref="/publish"
             />
@@ -169,9 +163,11 @@ export default function DashboardPage() {
                 className="glass-card flex flex-col gap-5 rounded-3xl p-5 lg:flex-row lg:items-center lg:justify-between"
               >
                 <div className="flex items-start gap-4">
-                  <div className="h-14 w-14 shrink-0 overflow-hidden rounded-2xl border border-white/15 bg-black">
-                    {app.icon_url && (
+                  <div className="h-14 w-14 shrink-0 overflow-hidden rounded-2xl border border-white/15 bg-black flex items-center justify-center">
+                    {app.icon_url ? (
                       <img src={app.icon_url} alt={app.name} className="h-full w-full object-cover" />
+                    ) : (
+                      <span className="text-lg font-semibold text-mint">{app.name.charAt(0)}</span>
                     )}
                   </div>
                   <div className="space-y-1">
@@ -217,7 +213,8 @@ export default function DashboardPage() {
                       setReleaseApp(app);
                       setNewVer("");
                       setNewNotes("");
-                      setNewApk(null);
+                      setNewApkUrl(app.apk_url || "");
+                      setNewSizeMb(app.apk_size_bytes ? String((app.apk_size_bytes / (1024 * 1024)).toFixed(1)) : "");
                       setVerErr(null);
                     }}
                     className="btn-glass h-10 px-4 text-xs border-mint/25 text-mint"
@@ -323,7 +320,6 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* Edit Modal */}
       {editingApp && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-lg">
           <div className="glass-card w-full max-w-md rounded-3xl p-6 space-y-4">
@@ -367,7 +363,6 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* New Version Modal */}
       {releaseApp && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-lg">
           <div className="glass-card w-full max-w-md rounded-3xl p-6 space-y-4">
@@ -375,11 +370,11 @@ export default function DashboardPage() {
               Release Update · {releaseApp.name}
             </h2>
             <label className="block space-y-1.5">
-              <span className="text-xs text-white/55">New Version</span>
+              <span className="text-xs text-white/55">New Version *</span>
               <input
                 value={newVer}
                 onChange={(e) => setNewVer(e.target.value)}
-                placeholder="e.g. 2.5.0"
+                placeholder="e.g. 1.1.0"
                 className="glass-input tabular-nums"
               />
             </label>
@@ -389,27 +384,28 @@ export default function DashboardPage() {
                 rows={3}
                 value={newNotes}
                 onChange={(e) => setNewNotes(e.target.value)}
-                placeholder="Bug fixes, performance gains..."
+                placeholder="Bug fixes, improvements..."
                 className="glass-input resize-none"
               />
             </label>
             <label className="block space-y-1.5">
-              <span className="text-xs text-white/55">Optional Updated APK (max 50 MB)</span>
+              <span className="text-xs text-white/55">Updated APK HTTPS URL</span>
               <input
-                type="file"
-                accept=".apk"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (!f) return;
-                  const err = validateApkFile(f);
-                  if (err) {
-                    setVerErr(err);
-                    return;
-                  }
-                  setVerErr(null);
-                  setNewApk(f);
-                }}
+                type="url"
+                value={newApkUrl}
+                onChange={(e) => setNewApkUrl(e.target.value)}
+                placeholder="https://github.com/you/app/releases/download/v1.1/app.apk"
                 className="glass-input text-xs"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-white/55">Size (MB)</span>
+              <input
+                type="number"
+                step="0.1"
+                value={newSizeMb}
+                onChange={(e) => setNewSizeMb(e.target.value)}
+                className="glass-input text-xs tabular-nums"
               />
             </label>
             {verErr && <p className="text-xs text-[#FF9AAB]">{verErr}</p>}
@@ -424,7 +420,12 @@ export default function DashboardPage() {
                     setVerErr("Enter a version number.");
                     return;
                   }
-                  await publishNewVersion(releaseApp.id, newVer, newNotes, newApk);
+                  if (newApkUrl && !isValidHttpsUrl(newApkUrl)) {
+                    setVerErr("Invalid APK URL.");
+                    return;
+                  }
+                  const bytes = newSizeMb ? Math.round(parseFloat(newSizeMb) * 1024 * 1024) : 0;
+                  await publishNewVersion(releaseApp.id, newVer, newNotes, newApkUrl, bytes);
                   setReleaseApp(null);
                 }}
                 className="btn-mint"

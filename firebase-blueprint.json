@@ -1,0 +1,196 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile (Public, PII-free)",
+      "description": "Public developer/community profile without email or private data.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 36, "pattern": "^[a-z0-9_.-]{3,36}$" },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 2048 },
+        "bio": { "type": "string", "maxLength": 400 },
+        "websiteUrl": { "type": "string", "maxLength": 512 },
+        "isDeveloper": { "type": "boolean" },
+        "developerBadge": { "type": "string", "maxLength": 60 },
+        "role": { "type": "string", "enum": ["user", "developer", "admin"] },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "username", "displayName", "isDeveloper", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "User Private Data",
+      "description": "Owner-only PII such as email address.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "AppListing": {
+      "title": "App Listing",
+      "description": "Published or pending community Android app listing.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "developerName": { "type": "string", "maxLength": 80 },
+        "slug": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9-]{2,64}$" },
+        "name": { "type": "string", "maxLength": 60 },
+        "tagline": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "category": { "type": "string", "maxLength": 40 },
+        "tags": { "type": "array", "maxItems": 10 },
+        "iconUrl": { "type": "string", "maxLength": 80000 },
+        "screenshots": { "type": "array", "maxItems": 6 },
+        "currentVersion": { "type": "string", "maxLength": 24 },
+        "packageName": { "type": "string", "maxLength": 120 },
+        "minAndroid": { "type": "string", "maxLength": 10 },
+        "apkUrl": { "type": "string", "maxLength": 2048 },
+        "apkSizeBytes": { "type": "number" },
+        "changelog": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "isFeatured": { "type": "boolean" },
+        "accentColor": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "publishedAt": { "type": "string" }
+      },
+      "required": ["ownerId", "developerName", "slug", "name", "tagline", "description", "category", "tags", "currentVersion", "minAndroid", "apkSizeBytes", "changelog", "status", "isFeatured", "accentColor", "createdAt", "updatedAt"]
+    },
+    "AppVersion": {
+      "title": "App Version Release",
+      "description": "Version changelog entry for an app.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "appStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "version": { "type": "string", "maxLength": 24 },
+        "changelog": { "type": "string", "maxLength": 2000 },
+        "apkUrl": { "type": "string", "maxLength": 2048 },
+        "apkSizeBytes": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["appId", "ownerId", "appStatus", "version", "changelog", "apkSizeBytes", "createdAt"]
+    },
+    "Review": {
+      "title": "App Review",
+      "description": "One rating and review per authenticated user per app.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 80 },
+        "rating": { "type": "number" },
+        "title": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["appId", "userId", "authorName", "rating", "title", "body", "createdAt", "updatedAt"]
+    },
+    "ReviewReaction": {
+      "title": "Review Reaction",
+      "description": "Reaction dock entry (love/fire/star/like/sparkles) keyed by reviewId_uid_type.",
+      "type": "object",
+      "properties": {
+        "reviewId": { "type": "string", "maxLength": 260 },
+        "appId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "reaction": { "type": "string", "enum": ["love", "fire", "star", "like", "sparkles"] },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["reviewId", "appId", "userId", "reaction", "createdAt"]
+    },
+    "HelpfulVote": {
+      "title": "Review Helpful Vote",
+      "description": "Per-user helpful vote keyed by reviewId_uid.",
+      "type": "object",
+      "properties": {
+        "reviewId": { "type": "string", "maxLength": 260 },
+        "appId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["reviewId", "appId", "userId", "createdAt"]
+    },
+    "DownloadRecord": {
+      "title": "Download Record",
+      "description": "Verified download record keyed by appId_uid.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["appId", "userId", "createdAt"]
+    },
+    "BugReport": {
+      "title": "Bug Report",
+      "description": "User-submitted bug report routed to the app owner and admin.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128 },
+        "appOwnerId": { "type": "string", "maxLength": 128 },
+        "appName": { "type": "string", "maxLength": 60 },
+        "appSlug": { "type": "string", "maxLength": 64 },
+        "reporterId": { "type": "string", "maxLength": 128 },
+        "reporterName": { "type": "string", "maxLength": 80 },
+        "title": { "type": "string", "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "deviceInfo": { "type": "string", "maxLength": 120 },
+        "appVersion": { "type": "string", "maxLength": 24 },
+        "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "status": { "type": "string", "enum": ["open", "fixed"] },
+        "developerNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["appId", "appOwnerId", "appName", "appSlug", "reporterId", "reporterName", "title", "description", "deviceInfo", "appVersion", "severity", "status", "createdAt", "updatedAt"]
+    },
+    "Bookmark": {
+      "title": "Bookmark",
+      "description": "Saved app bookmark keyed by uid_appId.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "appId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["userId", "appId", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Targeted user notification for approvals, rejections, new versions, and bug updates.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["app_approved", "app_rejected", "new_version", "bug_report", "bug_fixed", "new_review"] },
+        "title": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 400 },
+        "appId": { "type": "string", "maxLength": 128 },
+        "appSlug": { "type": "string", "maxLength": 64 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["userId", "type", "title", "message", "isRead", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": "UserProfile", "description": "Public PII-free user profiles." },
+    "/users_private/{userId}": { "schema": "UserPrivate", "description": "Owner-only PII." },
+    "/apps/{appId}": { "schema": "AppListing", "description": "Community apps catalog." },
+    "/appVersions/{versionId}": { "schema": "AppVersion", "description": "Version history entries." },
+    "/reviews/{reviewId}": { "schema": "Review", "description": "One rating/review per user per app." },
+    "/reviewReactions/{reactionId}": { "schema": "ReviewReaction", "description": "Per-user reactions on reviews." },
+    "/reviewHelpful/{voteId}": { "schema": "HelpfulVote", "description": "Per-user helpful votes on reviews." },
+    "/downloads/{downloadId}": { "schema": "DownloadRecord", "description": "Verified download events." },
+    "/bugReports/{bugId}": { "schema": "BugReport", "description": "Bug reports linked to apps." },
+    "/bookmarks/{bookmarkId}": { "schema": "Bookmark", "description": "User saved bookmarks." },
+    "/notifications/{notificationId}": { "schema": "Notification", "description": "Per-user notifications." }
+  }
+}
